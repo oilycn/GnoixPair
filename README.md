@@ -11,7 +11,7 @@
 
 ## 下载预编译包
 
-前往 [GitHub Releases](https://github.com/oilycn/GnoixPair/releases) 下载对应平台的二进制文件：
+前往 [GitHub Releases](https://github.com/oilycn/GnoixPair/releases) 下载对应平台的二进制文件（Windows 必须使用 v1.0.2 或更高版本）：
 
 - macOS（通用版）：`GnoixPair-darwin-universal`
 - macOS（Apple Silicon）：`GnoixPair-darwin-arm64`
@@ -29,10 +29,12 @@
 
 直接双击或终端运行对应平台二进制，工具仅监听 `127.0.0.1:18492` 并自动打开浏览器：
 
-- **新建独立配对并导出（推荐）**：生成独立的 `HostID` 与 RSA-2048 证书，不覆盖 Finder / iTunes 配对记录，在手机上点一次「信任」即可；
+- **新建独立配对并导出（推荐）**：生成独立的 `HostID` 与 RSA-2048 证书，在手机上点一次「信任」即可；配对成功后会把新记录写入本机 usbmuxd，作为当前电脑的有效配对记录，替换这台电脑原先的 Lockdown 配对记录。这样拔掉数据线再重新连接电脑时，Apple 服务不会把旧记录重新套回设备，避免几分钟或几小时后出现 `InvalidHostID`；
 - **读取本机已有配对**：直接导出系统 `usbmuxd` 已保存的配对记录，免重新点击信任。
 
-导出后会自动执行一次 `StartSession + 双向 TLS` 在线校验，确认文件立即可用。
+导出后会自动执行一次 `StartSession + 双向 TLS` 在线校验，确认文件立即可用，再写入本机 usbmuxd 的活动配对记录。**如果保存本机配对记录失败，本次不会导出文件**，以免给出一个重新连接电脑后就会失效的配对文件。
+
+> 如果你之前使用过 v1.0.1 或更早的 GnoixPair，请重新生成一份新文件。v1.0.1 生成的文件本身没有写坏，但它从未被登记到 Windows 的 usbmuxd；重新插入数据线时 Apple 服务会重新应用旧记录，导致手机端的 `HostID` 被替换。
 
 ## 导入 Gnoix
 

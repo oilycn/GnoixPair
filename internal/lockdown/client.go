@@ -388,6 +388,19 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 
 	report("verifying", "配对成功，正在用新生成的凭证验证 StartSession + 双向 TLS...")
 	verified, detail := verifySessionTLS(deviceID, record)
+	if !verified {
+		return nil, fmt.Errorf("设备配对成功但新凭证在线校验失败：%s", detail)
+	}
+
+	// Pair alone only leaves the device-side trust record. Windows' Apple
+	// service / usbmuxd still has its old per-device record until this call;
+	// reconnecting the cable would then re-apply the old pairing and overwrite
+	// the HostID we just created. Persist our fresh record as the active host
+	// record BEFORE handing the file to the user.
+	report("saving", "配对成功，正在写入本机 usbmuxd 活动配对记录...")
+	if err := usbmux.SavePairRecord(deviceID, udid, xmlBytes); err != nil {
+		return nil, fmt.Errorf("设备已配对，但把新配对记录写入本机 usbmuxd 失败：%w。请确认 Apple Mobile Device Service 正常运行后重试", err)
+	}
 
 	fileName := safeFileName(udid) + ".mobiledevicepairing"
 	return &ExportResult{
@@ -400,7 +413,7 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 		FileName:       fileName,
 		PlistXML:       xmlBytes,
 		VerifiedTLS:    verified,
-		VerifyDetail:   detail,
+		VerifyDetail:   detail + "；新记录已写入本机 usbmuxd，重新连接电脑不会回退到旧 HostID",
 		HasEscrowBag:   len(escrowBag) > 0,
 		Source:         "new_pair",
 	}, nil

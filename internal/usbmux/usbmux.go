@@ -224,6 +224,53 @@ func ReadPairRecord(udid string) ([]byte, map[string]any, error) {
 	return rawData, record, nil
 }
 
+// SavePairRecord installs recordXML as the active Classic Lockdown pairing
+// record of this computer for udid.
+//
+// Pairing directly with the device is not enough on Windows: Apple Mobile
+// Device Service / usbmuxd keeps its own per-device record. If the new
+// GnoixPair record is not saved there, the next USB reconnect makes Apple's
+// service apply its older record again and the device drops the fresh HostID.
+// Gnoix then receives InvalidHostID while the exported file itself was valid
+// when it was created.
+func SavePairRecord(deviceID int, udid string, recordXML []byte) error {
+	if deviceID <= 0 || udid == "" || len(recordXML) == 0 {
+		return errors.New("保存配对记录参数不完整")
+	}
+
+	conn, err := dial()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return savePairRecord(conn, deviceID, udid, recordXML)
+}
+
+func savePairRecord(conn net.Conn, deviceID int, udid string, recordXML []byte) error {
+	if err := sendPacket(conn, map[string]any{
+		"MessageType":    "SavePairRecord",
+		"PairRecordID":   udid,
+		"DeviceID":       deviceID,
+		"PairRecordData": recordXML,
+	}); err != nil {
+		return err
+	}
+	resp, err := recvPacket(conn)
+	if err != nil {
+		return err
+	}
+	if msgType := strFromAny(resp["MessageType"]); msgType == "Result" {
+		if num := intFromAny(resp["Number"]); num != 0 {
+			return fmt.Errorf("usbmuxd 拒绝保存配对记录 (code=%d)", num)
+		}
+		return nil
+	}
+	if errText := strFromAny(resp["Error"]); errText != "" {
+		return fmt.Errorf("usbmuxd 保存配对记录失败：%s", errText)
+	}
+	return fmt.Errorf("usbmuxd SavePairRecord 响应异常：%v", resp["MessageType"])
+}
+
 // Connect opens a raw TCP tunnel via usbmuxd to the given device port.
 func Connect(deviceID int, port uint16) (net.Conn, error) {
 	conn, err := dial()
