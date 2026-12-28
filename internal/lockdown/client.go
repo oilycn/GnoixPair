@@ -1,10 +1,16 @@
 package lockdown
 
 import (
+	"bytes"
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -19,41 +25,50 @@ import (
 const (
 	LockdownPort = 62078
 	clientLabel  = "GnoixPair"
+
+	// probeTimeout bounds the whole metadata probe of a single device, similar
+	// to idevice_pair's DESCRIBE_TIMEOUT (4s).
+	probeTimeout = 4 * time.Second
+
+	defaultTrustWait  = 90 * time.Second
+	defaultRetryDelay = 1500 * time.Millisecond
+	verifyTimeout     = 20 * time.Second
 )
 
 // DeviceInfo holds basic metadata probed from lockdownd over USB.
 type DeviceInfo struct {
-	DeviceID          int    `json:"deviceId"`
-	UDID              string `json:"udid"`
-	Name              string `json:"name"`
-	ProductType       string `json:"productType"`
-	ProductVersion    string `json:"productVersion"`
-	WiFiAddress       string `json:"wifiAddress,omitempty"`
-	PasswordProtected bool   `json:"passwordProtected"`
-	HasSystemPairing  bool   `json:"hasSystemPairing"`
-	ConnectionType    string `json:"connectionType"`
-	ProbeError        string `json:"probeError,omitempty"`
+	DeviceID         int    `json:"deviceId"`
+	UDID             string `json:"udid"`
+	Name             string `json:"name"`
+	ProductType      string `json:"productType"`
+	ProductVersion   string `json:"productVersion"`
+	HasSystemPairing bool   `json:"hasSystemPairing"`
+	ConnectionType   string `json:"connectionType"`
+	ProbeError       string `json:"probeError,omitempty"`
 }
 
 // ExportResult contains the exported Classic Lockdown pairing file and verification summary.
 type ExportResult struct {
-	UDID            string
-	DeviceName      string
-	ProductType     string
-	ProductVersion  string
-	HostID          string
-	SystemBUID      string
-	FileName        string
-	PlistXML        []byte
-	VerifiedTLS     bool
-	VerifyDetail    string
-	HasEscrowBag    bool
-	Source          string // "new_pair" | "system_record"
+	UDID           string
+	DeviceName     string
+	ProductType    string
+	ProductVersion string
+	HostID         string
+	SystemBUID     string
+	FileName       string
+	PlistXML       []byte
+	VerifiedTLS    bool
+	VerifyDetail   string
+	HasEscrowBag   bool
+	Source         string // "new_pair" | "system_record"
 }
 
 // Client speaks Apple's lockdownd plist protocol (4-byte BE length + XML plist).
 type Client struct {
 	conn net.Conn
+	// deadline, when non-zero, caps the total time spent in requests on this
+	// client. It is used for short-lived device probing.
+	deadline time.Time
 }
 
 func DialUSB(deviceID int) (*Client, error) {
@@ -70,6 +85,21 @@ func (c *Client) Close() {
 	}
 }
 
+// effectiveTimeout limits d to the remaining overall client deadline, if any.
+func (c *Client) effectiveTimeout(d time.Duration) time.Duration {
+	if c.deadline.IsZero() {
+		return d
+	}
+	remaining := time.Until(c.deadline)
+	if remaining <= 0 {
+		return time.Millisecond
+	}
+	if remaining < d {
+		return remaining
+	}
+	return d
+}
+
 func (c *Client) SendPlist(msg map[string]any) error {
 	if _, ok := msg["Label"]; !ok {
 		msg["Label"] = clientLabel
@@ -81,7 +111,7 @@ func (c *Client) SendPlist(msg map[string]any) error {
 	header := make([]byte, 4)
 	binary.BigEndian.PutUint32(header, uint32(len(body)))
 
-	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(c.effectiveTimeout(10 * time.Second)))
 	if _, err := c.conn.Write(header); err != nil {
 		return fmt.Errorf("lockdownd 写入长度头失败：%w", err)
 	}
@@ -95,7 +125,7 @@ func (c *Client) RecvPlist(timeout time.Duration) (map[string]any, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(c.effectiveTimeout(timeout)))
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(c.conn, header); err != nil {
 		return nil, fmt.Errorf("lockdownd 读取长度头失败：%w", err)
@@ -159,20 +189,34 @@ func (c *Client) GetValue(domain, key string) (any, error) {
 	return resp["Value"], nil
 }
 
-func (c *Client) UpgradeTLS(hostCertPEM, hostKeyPEM []byte) error {
+// UpgradeTLS upgrades the lockdownd connection to mutually authenticated TLS.
+// The device certificate chain is verified against rootCertPEM, the Root CA
+// stored in the pairing record. Hostname verification is not applicable here
+// because the device certificate is issued by that local Root CA and carries
+// no SAN.
+func (c *Client) UpgradeTLS(hostCertPEM, hostKeyPEM, rootCertPEM []byte) error {
 	pair, err := tls.X509KeyPair(hostCertPEM, hostKeyPEM)
 	if err != nil {
 		return fmt.Errorf("加载 Host 证书/私钥失败：%w", err)
 	}
+	if len(parseCertificates(rootCertPEM)) == 0 {
+		return errors.New("配对记录中的 RootCertificate 无效，无法校验设备证书")
+	}
 	cfg := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, // Device cert is self-signed by our local Root CA
+		MinVersion: tls.VersionTLS12,
+		// Normal verification is replaced by VerifyPeerCertificate below so the
+		// chain is checked against the pairing record's Root CA without
+		// requiring a server name.
+		InsecureSkipVerify: true,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return &pair, nil
 		},
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			return verifyDeviceCertificateChain(rawCerts, rootCertPEM)
+		},
 	}
 	tlsConn := tls.Client(c.conn, cfg)
-	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = c.conn.SetDeadline(time.Now().Add(c.effectiveTimeout(10 * time.Second)))
 	if err := tlsConn.Handshake(); err != nil {
 		return fmt.Errorf("双向 TLS 握手失败：%w", err)
 	}
@@ -181,15 +225,190 @@ func (c *Client) UpgradeTLS(hostCertPEM, hostKeyPEM []byte) error {
 	return nil
 }
 
-// ProbeDeviceInfo queries public lockdownd metadata and checks whether the OS holds a pairing record.
+func parseCertificates(pemBlocks ...[]byte) []*x509.Certificate {
+	var certs []*x509.Certificate
+	for _, data := range pemBlocks {
+		rest := data
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+				certs = append(certs, cert)
+			}
+		}
+	}
+	return certs
+}
+
+// verifyDeviceCertificateChain verifies that rawCerts chains to the Root CA
+// stored in the pairing record. GnoixPair's own records use SHA-256 and go
+// through crypto/x509 directly. Records created by Apple's system pairing (and
+// older OpenSSL-based pairing tools) sign with SHA-1 RSA, which crypto/x509
+// rejects outright, so those fall back to an explicit SHA-1 RSA check.
+func verifyDeviceCertificateChain(rawCerts [][]byte, rootCertPEM []byte) error {
+	if len(rawCerts) == 0 {
+		return errors.New("设备未提供 TLS 证书")
+	}
+	roots := parseCertificates(rootCertPEM)
+	if len(roots) == 0 {
+		return errors.New("配对记录中的 RootCertificate 无效，无法校验设备证书")
+	}
+	leaf, err := x509.ParseCertificate(rawCerts[0])
+	if err != nil {
+		return fmt.Errorf("解析设备证书失败：%w", err)
+	}
+	pool := x509.NewCertPool()
+	for _, root := range roots {
+		pool.AddCert(root)
+	}
+	intermediates := x509.NewCertPool()
+	var extra []*x509.Certificate
+	for _, raw := range rawCerts[1:] {
+		if cert, err := x509.ParseCertificate(raw); err == nil {
+			intermediates.AddCert(cert)
+			extra = append(extra, cert)
+		}
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         pool,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err == nil {
+		return nil
+	}
+	if legacyErr := verifyChainAllowSHA1(leaf, extra, roots, 0); legacyErr != nil {
+		return fmt.Errorf("设备证书未通过 RootCA 校验：%w", legacyErr)
+	}
+	return nil
+}
+
+func verifyChainAllowSHA1(cert *x509.Certificate, intermediates, roots []*x509.Certificate, depth int) error {
+	now := time.Now()
+	if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return errors.New("证书不在有效期内")
+	}
+	if depth == 0 && !certAllowsServerAuth(cert) {
+		return errors.New("设备证书的扩展密钥用法不包含 serverAuth")
+	}
+	for _, root := range roots {
+		if bytes.Equal(root.Raw, cert.Raw) {
+			return nil // trust anchor from the pairing record
+		}
+	}
+	if depth >= 5 {
+		return errors.New("证书链层级过深")
+	}
+	parents := make([]*x509.Certificate, 0, len(roots)+len(intermediates))
+	parents = append(parents, roots...)
+	parents = append(parents, intermediates...)
+	var lastErr error = errors.New("未找到签发该证书的 Root CA")
+	for _, parent := range parents {
+		if bytes.Equal(parent.Raw, cert.Raw) || !parent.IsCA {
+			continue
+		}
+		if parent.KeyUsage != 0 && parent.KeyUsage&x509.KeyUsageCertSign == 0 {
+			continue
+		}
+		if err := verifySignatureAllowSHA1(cert, parent); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := verifyChainAllowSHA1(parent, intermediates, roots, depth+1); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
+func certAllowsServerAuth(cert *x509.Certificate) bool {
+	if len(cert.ExtKeyUsage) == 0 && len(cert.UnknownExtKeyUsage) == 0 {
+		return true
+	}
+	for _, usage := range cert.ExtKeyUsage {
+		if usage == x509.ExtKeyUsageServerAuth || usage == x509.ExtKeyUsageAny {
+			return true
+		}
+	}
+	return false
+}
+
+func verifySignatureAllowSHA1(cert, parent *x509.Certificate) error {
+	if cert.SignatureAlgorithm == x509.SHA1WithRSA {
+		pub, ok := parent.PublicKey.(*rsa.PublicKey)
+		if !ok {
+			return errors.New("SHA-1 签名但签发者不是 RSA 公钥")
+		}
+		digest := sha1.Sum(cert.RawTBSCertificate)
+		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA1, digest[:], cert.Signature); err != nil {
+			return fmt.Errorf("签名校验失败：%w", err)
+		}
+		return nil
+	}
+	return cert.CheckSignatureFrom(parent)
+}
+
+// startSessionWithRecord sends StartSession using the pairing record and, when
+// the device requires it, upgrades the connection to mutually authenticated
+// TLS. It returns the session ID so the caller can send StopSession.
+func (c *Client) startSessionWithRecord(record map[string]any) (sessionID string, enableSSL bool, err error) {
+	hostID := asString(record["HostID"])
+	if hostID == "" {
+		return "", false, errors.New("配对记录缺少 HostID")
+	}
+	req := map[string]any{
+		"Request": "StartSession",
+		"HostID":  hostID,
+	}
+	if buid := asString(record["SystemBUID"]); buid != "" {
+		req["SystemBUID"] = buid
+	}
+	resp, err := c.Request(req, 10*time.Second)
+	if err != nil {
+		return "", false, fmt.Errorf("StartSession 请求失败：%w", err)
+	}
+	if errStr := asString(resp["Error"]); errStr != "" {
+		return "", false, fmt.Errorf("StartSession 被拒：%s", errStr)
+	}
+	sessionID = asString(resp["SessionID"])
+	enableSSL, _ = resp["EnableSessionSSL"].(bool)
+	if enableSSL {
+		hostCert, _ := record["HostCertificate"].([]byte)
+		hostKey, _ := record["HostPrivateKey"].([]byte)
+		rootCert, _ := record["RootCertificate"].([]byte)
+		if len(hostCert) == 0 || len(hostKey) == 0 {
+			return sessionID, enableSSL, errors.New("配对记录缺少 HostCertificate / HostPrivateKey")
+		}
+		if err := c.UpgradeTLS(hostCert, hostKey, rootCert); err != nil {
+			return sessionID, enableSSL, err
+		}
+	}
+	return sessionID, enableSSL, nil
+}
+
+// ProbeDeviceInfo queries lockdownd metadata and checks whether the OS holds a
+// pairing record. Network (Wi-Fi) connections need an authenticated session
+// with the stored record before protected values can be read, mirroring
+// idevice_pair's usbmuxd handling.
 func ProbeDeviceInfo(dev usbmux.Device) DeviceInfo {
 	info := DeviceInfo{
 		DeviceID:       dev.DeviceID,
 		UDID:           dev.UDID,
 		ConnectionType: dev.ConnectionType,
 	}
-	if _, rec, err := usbmux.ReadPairRecord(dev.UDID); err == nil && hasLockdownKeys(rec) {
-		info.HasSystemPairing = true
+	var record map[string]any
+	if _, rec, err := usbmux.ReadPairRecord(dev.UDID); err == nil {
+		record = rec
+		if hasLockdownKeys(rec) {
+			info.HasSystemPairing = true
+		}
 	}
 
 	c, err := DialUSB(dev.DeviceID)
@@ -198,45 +417,86 @@ func ProbeDeviceInfo(dev usbmux.Device) DeviceInfo {
 		return info
 	}
 	defer c.Close()
+	c.deadline = time.Now().Add(probeTimeout)
 
 	if _, err := c.QueryType(); err != nil {
 		info.ProbeError = err.Error()
 		return info
 	}
-	if v, err := c.GetValue("", "DeviceName"); err == nil {
-		info.Name = asString(v)
-	}
-	if v, err := c.GetValue("", "ProductType"); err == nil {
-		info.ProductType = asString(v)
-	}
-	if v, err := c.GetValue("", "ProductVersion"); err == nil {
-		info.ProductVersion = asString(v)
-	}
-	if v, err := c.GetValue("", "UniqueDeviceID"); err == nil && asString(v) != "" {
-		info.UDID = asString(v)
-	}
-	if v, err := c.GetValue("", "WiFiAddress"); err == nil {
-		info.WiFiAddress = asString(v)
-	}
-	if v, err := c.GetValue("", "PasswordProtected"); err == nil {
-		if b, ok := v.(bool); ok {
-			info.PasswordProtected = b
+	if dev.ConnectionType != "USB" && hasLockdownKeys(record) {
+		sessionID, _, sessErr := c.startSessionWithRecord(record)
+		if sessErr != nil {
+			info.ProbeError = sessErr.Error()
+		} else if sessionID != "" {
+			defer func() {
+				_, _ = c.Request(map[string]any{"Request": "StopSession", "SessionID": sessionID}, 2*time.Second)
+			}()
 		}
 	}
+	readString := func(key string, dst *string, reportError bool) {
+		v, err := c.GetValue("", key)
+		if err != nil {
+			if reportError && info.ProbeError == "" {
+				info.ProbeError = err.Error()
+			}
+			return
+		}
+		if s := asString(v); s != "" {
+			*dst = s
+		}
+	}
+	readString("DeviceName", &info.Name, true)
+	readString("ProductType", &info.ProductType, true)
+	readString("ProductVersion", &info.ProductVersion, true)
+	// UDID already comes from usbmuxd; a failure here is not worth a warning.
+	readString("UniqueDeviceID", &info.UDID, false)
 	return info
 }
 
+// pairDeps bundles the side-effecting steps of pairing so retry/error paths can
+// be exercised in unit tests without a physical device.
+type pairDeps struct {
+	dial       func(deviceID int) (*Client, error)
+	readBUID   func() (string, error)
+	saveRecord func(deviceID int, udid string, recordXML []byte) error
+	verify     func(deviceID int, record map[string]any) (bool, string)
+	trustWait  time.Duration
+	retryDelay time.Duration
+}
+
+func defaultPairDeps() pairDeps {
+	return pairDeps{
+		dial:       DialUSB,
+		readBUID:   usbmux.ReadBUID,
+		saveRecord: usbmux.SavePairRecord,
+		verify:     verifySessionTLS,
+	}
+}
+
 // PairAndExport performs an independent Classic Lockdown USB pairing (fresh HostID + certs),
-// never overwriting the OS pair record, and immediately verifies StartSession + mTLS.
+// verifies StartSession + mutual TLS with the new credentials, and installs the new
+// record as this computer's active pairing record in usbmuxd before returning it.
 func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, message string)) (*ExportResult, error) {
+	return pairAndExport(ctx, deviceID, defaultPairDeps(), onProgress)
+}
+
+func pairAndExport(ctx context.Context, deviceID int, deps pairDeps, onProgress func(stage, message string)) (*ExportResult, error) {
 	report := func(stage, msg string) {
 		if onProgress != nil {
 			onProgress(stage, msg)
 		}
 	}
+	trustWait := deps.trustWait
+	if trustWait <= 0 {
+		trustWait = defaultTrustWait
+	}
+	retryDelay := deps.retryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultRetryDelay
+	}
 
 	report("connecting", "正在通过 USB 连接设备 lockdownd:62078...")
-	c, err := DialUSB(deviceID)
+	c, err := deps.dial(deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +525,7 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 		return nil, errors.New("设备返回的 DevicePublicKey 格式无效或为空")
 	}
 
-	systemBUID, err := usbmux.ReadBUID()
+	systemBUID, err := deps.readBUID()
 	if err != nil || systemBUID == "" {
 		systemBUID = newUUID()
 	}
@@ -293,7 +553,7 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 		},
 	}
 
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(trustWait)
 	var escrowBag []byte
 	paired := false
 
@@ -301,22 +561,45 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 		if err := ctx.Err(); err != nil {
 			return nil, errors.New("配对已取消")
 		}
-		resp, err := c.Request(pairReq, 15*time.Second)
-		if err != nil {
-			if time.Now().Before(deadline) {
-				report("waiting_trust", "等待设备响应（如手机弹出提示，请解锁并点击「信任此电脑」后输入锁屏密码）...")
-				if !sleepCtx(ctx, 1500*time.Millisecond) {
+
+		// (Re)connect after a dropped connection. idevice_pair keeps sending
+		// Pair on the existing connection while the dialog is pending; when the
+		// transport itself fails we reconnect first, and a failed dial must
+		// never leave a nil client behind.
+		if c == nil {
+			nc, dialErr := deps.dial(deviceID)
+			if dialErr == nil {
+				if _, queryErr := nc.QueryType(); queryErr == nil {
+					c = nc
+				} else {
+					nc.Close()
+					dialErr = queryErr
+				}
+			}
+			if c == nil {
+				if time.Now().After(deadline) {
+					return nil, fmt.Errorf("等待信任超时（%s），且设备连接已断开：%w", trustWait, dialErr)
+				}
+				report("waiting_trust", "与设备的连接已断开，正在等待设备重新连接（请重新插线并解锁屏幕）...")
+				if !sleepCtx(ctx, retryDelay) {
 					return nil, errors.New("配对已取消")
 				}
-				c.Close()
-				c, err = DialUSB(deviceID)
-				if err != nil {
-					continue
-				}
-				_, _ = c.QueryType()
 				continue
 			}
-			return nil, fmt.Errorf("Pair 请求失败：%w", err)
+		}
+
+		resp, reqErr := c.Request(pairReq, 15*time.Second)
+		if reqErr != nil {
+			if time.Now().After(deadline) {
+				return nil, fmt.Errorf("Pair 请求失败：%w", reqErr)
+			}
+			report("waiting_trust", "等待设备响应（如手机弹出提示，请解锁并点击「信任此电脑」后输入锁屏密码）...")
+			c.Close()
+			c = nil
+			if !sleepCtx(ctx, retryDelay) {
+				return nil, errors.New("配对已取消")
+			}
+			continue
 		}
 
 		errCode := asString(resp["Error"])
@@ -337,14 +620,18 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 			return nil, errors.New("用户在 iPhone 上拒绝了信任请求（UserDeniedPairing）")
 		case "InvalidHostID":
 			return nil, errors.New("设备拒绝了 HostID（InvalidHostID）")
+		case "PairingProhibitedOverThisConnection", "GetProhibited":
+			return nil, fmt.Errorf("设备不允许在当前连接上配对（%s），请解锁设备并确认已允许 USB 配件访问后重试", errCode)
+		case "PairingFailed":
+			return nil, errors.New("设备返回 PairingFailed，配对失败，请重新插线后重试")
 		default:
 			return nil, fmt.Errorf("设备返回配对错误：%s", errCode)
 		}
 
 		if time.Now().After(deadline) {
-			return nil, errors.New("等待用户在 iPhone 上点击「信任」超时（90 秒）")
+			return nil, fmt.Errorf("等待用户在 iPhone 上点击「信任」超时（%s）", trustWait)
 		}
-		if !sleepCtx(ctx, 1500*time.Millisecond) {
+		if !sleepCtx(ctx, retryDelay) {
 			return nil, errors.New("配对已取消")
 		}
 	}
@@ -387,19 +674,27 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 	}
 
 	report("verifying", "配对成功，正在用新生成的凭证验证 StartSession + 双向 TLS...")
-	verified, detail := verifySessionTLS(deviceID, record)
-	if !verified {
-		return nil, fmt.Errorf("设备配对成功但新凭证在线校验失败：%s", detail)
+	verified, detail := deps.verify(deviceID, record)
+	if verified {
+		report("saving", "配对成功，正在写入本机 usbmuxd 活动配对记录...")
+	} else {
+		report("saving", "在线校验未通过（"+detail+"），仍会保存并导出配对记录，避免已生成的凭证丢失...")
 	}
 
-	// Pair alone only leaves the device-side trust record. Windows' Apple
-	// service / usbmuxd still has its old per-device record until this call;
-	// reconnecting the cable would then re-apply the old pairing and overwrite
-	// the HostID we just created. Persist our fresh record as the active host
-	// record BEFORE handing the file to the user.
-	report("saving", "配对成功，正在写入本机 usbmuxd 活动配对记录...")
-	if err := usbmux.SavePairRecord(deviceID, udid, xmlBytes); err != nil {
-		return nil, fmt.Errorf("设备已配对，但把新配对记录写入本机 usbmuxd 失败：%w。请确认 Apple Mobile Device Service 正常运行后重试", err)
+	// Pair alone only leaves the device-side trust record. The OS pairing
+	// service still holds the old per-device record until this call; a later
+	// reconnect would then re-apply the old pairing and overwrite the HostID we
+	// just created. Persist our fresh record BEFORE handing the file to the user.
+	// This also runs when the online check failed: the device already trusts the
+	// new HostID, so dropping the new record would leave phone and host out of
+	// sync (previously the keys were simply lost on a transient check failure).
+	if err := deps.saveRecord(deviceID, udid, xmlBytes); err != nil {
+		return nil, fmt.Errorf("设备已配对成功，但把新配对记录写入本机 usbmuxd 失败：%w。请确认 Apple Mobile Device Service（Windows）或 usbmuxd 正常运行后重新执行配对", err)
+	}
+
+	verifyDetail := detail + "；新记录已写入本机 usbmuxd，重新连接电脑不会回退到旧 HostID"
+	if !verified {
+		verifyDetail = "在线校验未通过：" + detail + "；新记录已写入本机 usbmuxd，建议重新插拔数据线后重试，或直接在 Gnoix 中验证"
 	}
 
 	fileName := safeFileName(udid) + ".mobiledevicepairing"
@@ -413,7 +708,7 @@ func PairAndExport(ctx context.Context, deviceID int, onProgress func(stage, mes
 		FileName:       fileName,
 		PlistXML:       xmlBytes,
 		VerifiedTLS:    verified,
-		VerifyDetail:   detail + "；新记录已写入本机 usbmuxd，重新连接电脑不会回退到旧 HostID",
+		VerifyDetail:   verifyDetail,
 		HasEscrowBag:   len(escrowBag) > 0,
 		Source:         "new_pair",
 	}, nil
@@ -459,16 +754,22 @@ func ReadSystemPairRecord(udid string, deviceID int) (*ExportResult, error) {
 	} else {
 		res.VerifyDetail = "未提供活跃 USB deviceId，跳过在线 TLS 校验"
 	}
+	if !res.VerifiedTLS && deviceID > 0 {
+		res.VerifyDetail = "在线校验未通过：" + res.VerifyDetail
+	}
 	return res, nil
 }
 
 func verifySessionTLS(deviceID int, record map[string]any) (bool, string) {
 	hostID := asString(record["HostID"])
-	systemBUID := asString(record["SystemBUID"])
 	hostCert, _ := record["HostCertificate"].([]byte)
 	hostKey, _ := record["HostPrivateKey"].([]byte)
+	rootCert, _ := record["RootCertificate"].([]byte)
 	if hostID == "" || len(hostCert) == 0 || len(hostKey) == 0 {
 		return false, "记录缺少 HostID / HostCertificate / HostPrivateKey"
+	}
+	if len(rootCert) == 0 {
+		return false, "记录缺少 RootCertificate，无法校验设备证书"
 	}
 
 	c, err := DialUSB(deviceID)
@@ -476,34 +777,18 @@ func verifySessionTLS(deviceID int, record map[string]any) (bool, string) {
 		return false, fmt.Sprintf("连接 62078 校验失败：%v", err)
 	}
 	defer c.Close()
+	c.deadline = time.Now().Add(verifyTimeout)
 
 	if _, err := c.QueryType(); err != nil {
 		return false, fmt.Sprintf("QueryType 校验失败：%v", err)
 	}
 
-	req := map[string]any{
-		"Request": "StartSession",
-		"HostID":  hostID,
-	}
-	if systemBUID != "" {
-		req["SystemBUID"] = systemBUID
-	}
-	resp, err := c.Request(req, 10*time.Second)
+	sessionID, enableSSL, err := c.startSessionWithRecord(record)
 	if err != nil {
-		return false, fmt.Sprintf("StartSession 请求失败：%v", err)
+		return false, err.Error()
 	}
-	if errStr := asString(resp["Error"]); errStr != "" {
-		return false, fmt.Sprintf("StartSession 被拒：%s", errStr)
-	}
-	sessionID := asString(resp["SessionID"])
-	enableSSL := true
-	if b, ok := resp["EnableSessionSSL"].(bool); ok {
-		enableSSL = b
-	}
-	if enableSSL {
-		if err := c.UpgradeTLS(hostCert, hostKey); err != nil {
-			return false, err.Error()
-		}
+	if !enableSSL {
+		return false, "设备未启用会话 SSL（EnableSessionSSL=false），未完成双向 TLS 校验"
 	}
 	devNameVal, err := c.GetValue("", "DeviceName")
 	if sessionID != "" {
@@ -515,7 +800,7 @@ func verifySessionTLS(deviceID int, record map[string]any) (bool, string) {
 	if err != nil {
 		return false, fmt.Sprintf("TLS 内读取 DeviceName 失败：%v", err)
 	}
-	return true, fmt.Sprintf("StartSession + 双向 TLS 校验通过（设备：%s）", asString(devNameVal))
+	return true, fmt.Sprintf("StartSession + 双向 TLS 校验通过（设备：%s，设备证书已通过 RootCA 校验）", asString(devNameVal))
 }
 
 func hasLockdownKeys(record map[string]any) bool {

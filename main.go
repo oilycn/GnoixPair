@@ -17,7 +17,7 @@ import (
 	"gnoixpair/internal/web"
 )
 
-const version = "1.0.2"
+const version = "1.0.3"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -204,7 +204,7 @@ func writeResult(res *lockdown.ExportResult, outPath string) {
 	if res.VerifiedTLS {
 		fmt.Printf("TLS 校验：通过 — %s\n", res.VerifyDetail)
 	} else {
-		fmt.Printf("TLS 校验：未通过 — %s\n", res.VerifyDetail)
+		fmt.Fprintf(os.Stderr, "警告：TLS 校验未通过 — %s\n", res.VerifyDetail)
 	}
 }
 

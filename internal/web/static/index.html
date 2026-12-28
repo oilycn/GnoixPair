@@ -192,10 +192,13 @@
       color: #fff;
       text-decoration: none;
       padding: 8px 14px;
+      border: 0;
       border-radius: 9px;
       font-weight: 600;
       font-size: 13px;
+      cursor: pointer;
     }
+    .download-link:disabled { opacity: 0.6; cursor: wait; }
     .empty {
       text-align: center;
       padding: 28px 12px;
@@ -241,7 +244,7 @@
     <header>
       <div class="brand">
         <h1>GnoixPair</h1>
-        <p>为 Gnoix 宿主导出免回环 <code>lockdownd:62078</code> 直连所需的 Classic Lockdown 配对文件</p>
+        <p>为 Gnoix 宿主导出免 VPN 直连所需的 Classic Lockdown 配对文件</p>
       </div>
       <span class="badge">仅本机运行 · 零上传</span>
     </header>
@@ -268,10 +271,10 @@
       </div>
       <ol class="tips">
         <li>用数据线将 iPhone / iPad 连接至电脑并解锁屏幕；Windows 用户需先安装 <strong>Apple Devices</strong> 或 <strong>iTunes</strong>。</li>
-        <li>推荐使用 <strong>「新建独立配对并导出」</strong>：会生成独立的 <code>HostID</code> 和 RSA-2048 证书，不覆盖系统 Finder / iTunes 配对记录，插线在手机上点击一次「信任」即可。</li>
+        <li>推荐使用 <strong>「新建独立配对并导出」</strong>：会生成独立的 <code>HostID</code> 和 RSA-2048 证书，插线在手机上点击一次「信任」即可。配对成功后会把新记录写入本机 usbmuxd，作为这台电脑当前有效的 Lockdown 配对记录，替换原先的旧记录（Finder / iTunes / Xcode 之后会使用新记录）。</li>
         <li>若电脑之前已信任过该手机，也可点 <strong>「读取本机已有配对」</strong> 秒级导出（免重新点信任）。</li>
         <li>导出后将 <code>.mobiledevicepairing</code> 文件传到手机，在 Gnoix 中打开「设置 → AutoSign → 设备配对凭证」（或配对向导的「导入配对文件」）并选择该文件即可。Gnoix 已内置免 VPN 直连，<strong>无需安装任何插件</strong>。</li>
-        <li>连接 <strong>Wi-Fi</strong>，或<strong>蜂窝网络 + 开启个人热点</strong>（无需连接其他设备）后会自动启用免回环直连；纯蜂窝且关闭热点时无法本地回流。</li>
+        <li>连接 <strong>Wi-Fi</strong>，或<strong>蜂窝网络 + 开启个人热点</strong>（无需连接其他设备）后会自动启用免 VPN 本机直连；纯蜂窝且未开热点时自动回退 <code>10.7.0.1</code> 回环 VPN。</li>
       </ol>
     </section>
 
@@ -281,27 +284,32 @@
   <script>
     const TOKEN = "__GNOIX_TOKEN__";
     let pollTimer = null;
-    let activeJobId = null;
+    let activeJobId = null;   // latest job id, kept after completion for download
+    let jobRunning = false;   // true while a job is in flight
+    let polling = false;
+    let loadingDevices = false;
 
     function apiHeaders(extra) {
       return Object.assign({ "X-Gnoix-Token": TOKEN }, extra || {});
     }
 
     function escapeHTML(str) {
-      return String(str || "").replace(/[&<>"']/g, s => ({
+      return String(str == null ? "" : str).replace(/[&<>"']/g, s => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
       }[s]));
     }
 
     async function loadDevices() {
+      if (loadingDevices) return;
+      loadingDevices = true;
       const btn = document.getElementById("refreshBtn");
       btn.disabled = true;
       try {
         const res = await fetch("/api/devices", { headers: apiHeaders() });
         const data = await res.json();
         const errBox = document.getElementById("deviceError");
-        if (data.error) {
-          errBox.innerHTML = `<div class="banner banner-err">${escapeHTML(data.error)}</div>`;
+        if (!res.ok || data.error) {
+          errBox.innerHTML = `<div class="banner banner-err">${escapeHTML(data.error || ("请求失败 (" + res.status + ")"))}</div>`;
         } else {
           errBox.innerHTML = "";
         }
@@ -310,6 +318,7 @@
         document.getElementById("deviceError").innerHTML =
           `<div class="banner banner-err">无法访问本地服务：${escapeHTML(e.message)}</div>`;
       } finally {
+        loadingDevices = false;
         btn.disabled = false;
       }
     }
@@ -320,6 +329,7 @@
         container.innerHTML = `<div class="empty">未检测到通过 USB 连接的 iOS 设备。<br>请插上数据线并解锁手机，稍候会自动刷新。</div>`;
         return;
       }
+      const disabled = jobRunning ? "disabled" : "";
       container.innerHTML = devices.map(d => {
         const name = d.name || "未命名 iOS 设备";
         const model = [d.productType, d.productVersion ? "iOS " + d.productVersion : ""].filter(Boolean).join(" · ");
@@ -329,6 +339,10 @@
         const probeNote = d.probeError
           ? `<div class="banner banner-warn">读取设备信息提示：${escapeHTML(d.probeError)}（仍可尝试新建独立配对）</div>`
           : "";
+        const deviceId = Number(d.deviceId) || 0;
+        const isUSB = (d.connectionType || "USB") === "USB";
+        const pairDisabled = (jobRunning || !isUSB) ? "disabled" : "";
+        const pairTitle = isUSB ? "" : `title="Wi-Fi 连接的设备使用系统已有配对，请点击「读取本机已有配对」"`;
         return `
           <div class="device">
             <div class="device-top">
@@ -341,23 +355,45 @@
             </div>
             ${probeNote}
             <div class="device-actions">
-              <button class="btn-primary" onclick="startPair(${d.deviceId}, '${escapeHTML(d.udid)}')">新建独立配对并导出（推荐）</button>
-              <button class="btn-secondary" ${d.hasSystemPairing ? "" : "disabled"} onclick="readExisting(${d.deviceId}, '${escapeHTML(d.udid)}')">读取本机已有配对</button>
+              <button class="btn-primary" ${pairDisabled} ${pairTitle} data-action="pair" data-device-id="${deviceId}" data-udid="${escapeHTML(d.udid)}">新建独立配对并导出（推荐）</button>
+              <button class="btn-secondary" ${disabled} ${d.hasSystemPairing ? "" : "disabled"} data-action="read" data-device-id="${deviceId}" data-udid="${escapeHTML(d.udid)}">读取本机已有配对</button>
             </div>
           </div>`;
       }).join("");
     }
 
-    async function startPair(deviceId, udid) {
-      await launchJob("/api/pair", { deviceId, udid });
+    document.getElementById("devices").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn || btn.disabled || jobRunning) return;
+      const deviceId = Number(btn.dataset.deviceId) || 0;
+      const udid = btn.dataset.udid || "";
+      if (btn.dataset.action === "pair") launchJob("/api/pair", { deviceId, udid });
+      else if (btn.dataset.action === "read") launchJob("/api/read-existing", { deviceId, udid });
+    });
+
+    document.getElementById("jobContent").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action='download']");
+      if (btn) downloadJob(btn.dataset.fileName || "", btn);
+    });
+
+    function setJobRunning(running) {
+      jobRunning = running;
+      if (!running) loadDevices();
     }
 
-    async function readExisting(deviceId, udid) {
-      await launchJob("/api/read-existing", { deviceId, udid });
+    function stopPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    function setDeviceButtonsDisabled(disabled) {
+      document.querySelectorAll("#devices button[data-action]").forEach(b => { b.disabled = disabled; });
     }
 
     async function launchJob(url, body) {
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      stopPolling();
+      activeJobId = null;
+      jobRunning = true;
+      setDeviceButtonsDisabled(true);
       const card = document.getElementById("jobCard");
       const content = document.getElementById("jobContent");
       card.style.display = "block";
@@ -368,31 +404,74 @@
           headers: apiHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(body)
         });
-        const data = await res.json();
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
         if (!res.ok || data.error) {
-          content.innerHTML = `<div class="banner banner-err">${escapeHTML(data.error || "启动失败")}</div>`;
+          content.innerHTML = `<div class="banner banner-err">${escapeHTML(data.error || ("启动失败 (" + res.status + ")"))}</div>`;
+          setJobRunning(false);
           return;
         }
         activeJobId = data.jobId;
-        await pollJob();
         pollTimer = setInterval(pollJob, 900);
+        await pollJob();
       } catch (e) {
         content.innerHTML = `<div class="banner banner-err">请求失败：${escapeHTML(e.message)}</div>`;
+        setJobRunning(false);
       }
     }
 
     async function pollJob() {
-      if (!activeJobId) return;
+      if (!activeJobId || !jobRunning || polling) return;
+      polling = true;
+      const id = activeJobId;
+      const content = document.getElementById("jobContent");
       try {
-        const res = await fetch(`/api/jobs/${activeJobId}`, { headers: apiHeaders() });
+        const res = await fetch(`/api/jobs/${encodeURIComponent(id)}`, { headers: apiHeaders() });
+        if (res.status === 404) {
+          stopPolling();
+          activeJobId = null;
+          content.innerHTML = `<div class="banner banner-err"><strong>任务已失效</strong><div>本地服务可能已重启，请重新操作。</div></div>`;
+          setJobRunning(false);
+          return;
+        }
+        if (!res.ok) return;
         const job = await res.json();
+        if (id !== activeJobId) return;
         renderJob(job);
         if (job.status === "done" || job.status === "error") {
-          clearInterval(pollTimer);
-          pollTimer = null;
-          loadDevices();
+          stopPolling();
+          setJobRunning(false);
         }
-      } catch (_) {}
+      } catch (_) {
+        // Transient network error: keep polling while the job is running.
+      } finally {
+        polling = false;
+      }
+    }
+
+    async function downloadJob(fileName, btn) {
+      if (!activeJobId) return;
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "正在准备下载...";
+      try {
+        const res = await fetch(`/api/download/${encodeURIComponent(activeJobId)}`, { headers: apiHeaders() });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName || "gnoix.mobiledevicepairing";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      } catch (e) {
+        alert("下载失败：" + e.message + "（任务可能已过期，请重新生成）");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
+      }
     }
 
     function renderJob(job) {
@@ -423,7 +502,7 @@
           <div>${escapeHTML(job.verifyDetail || job.message)}</div>
           <div class="download-row">
             <code>${escapeHTML(job.fileName)}</code>
-            <a class="download-link" href="${escapeHTML(job.downloadUrl)}" download="${escapeHTML(job.fileName)}">下载配对文件</a>
+            <button type="button" class="download-link" data-action="download" data-file-name="${escapeHTML(job.fileName)}">下载配对文件</button>
           </div>
           <div style="font-size:12px;opacity:.9">HostID: <code>${escapeHTML(job.hostId || "-")}</code> · 来源: ${job.source === "new_pair" ? "独立新建配对" : "系统已有配对记录"}</div>
         </div>`;
@@ -431,7 +510,7 @@
     }
 
     loadDevices();
-    setInterval(() => { if (!activeJobId || !pollTimer) loadDevices(); }, 4000);
+    setInterval(() => { if (!jobRunning) loadDevices(); }, 4000);
   </script>
 </body>
 </html>

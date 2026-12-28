@@ -4,7 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "🧪 运行单元测试..."
+echo "🧪 检查格式并运行单元测试..."
+unformatted="$(gofmt -l .)"
+if [ -n "$unformatted" ]; then
+  echo "以下文件未通过 gofmt："
+  echo "$unformatted"
+  exit 1
+fi
+go vet ./...
 go test -v ./...
 
 DIST_DIR="$ROOT_DIR/dist"
