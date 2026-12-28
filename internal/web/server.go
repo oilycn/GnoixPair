@@ -55,6 +55,8 @@ type Server struct {
 	jobs      map[string]*Job
 	activeJob string
 	mux       *http.ServeMux
+	// listDevices is usbmux.ListDevices in production and replaceable in tests.
+	listDevices func() ([]usbmux.Device, error)
 }
 
 func NewServer() (*Server, error) {
@@ -63,9 +65,10 @@ func NewServer() (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		token: hex.EncodeToString(tokenBytes),
-		jobs:  make(map[string]*Job),
-		mux:   http.NewServeMux(),
+		token:       hex.EncodeToString(tokenBytes),
+		jobs:        make(map[string]*Job),
+		mux:         http.NewServeMux(),
+		listDevices: usbmux.ListDevices,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -184,7 +187,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "仅支持 GET"})
 		return
 	}
-	rawDevices, err := usbmux.ListDevices()
+	rawDevices, err := s.listDevices()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"devices": []lockdown.DeviceInfo{},
@@ -213,6 +216,15 @@ type pairRequest struct {
 	UDID     string `json:"udid"`
 }
 
+func findDeviceByID(devices []usbmux.Device, deviceID int) *usbmux.Device {
+	for i := range devices {
+		if devices[i].DeviceID == deviceID {
+			return &devices[i]
+		}
+	}
+	return nil
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
@@ -233,6 +245,23 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.DeviceID <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少有效的 deviceId"})
+		return
+	}
+	// Creating a fresh pairing is a USB-only operation (like idevicepair /
+	// idevice_pair); network devices must reuse the pairing record the OS
+	// already holds.
+	devices, err := s.listDevices()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无法列出已连接设备：" + err.Error()})
+		return
+	}
+	target := findDeviceByID(devices, req.DeviceID)
+	if target == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "设备未连接或已断开，请重新插线并刷新设备列表"})
+		return
+	}
+	if target.ConnectionType != "USB" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "新建配对需要通过 USB 数据线连接设备；Wi-Fi 连接的设备请使用「读取本机已有配对」"})
 		return
 	}
 

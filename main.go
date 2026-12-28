@@ -17,7 +17,7 @@ import (
 	"gnoixpair/internal/web"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -53,7 +53,7 @@ func printUsage() {
                                     启动本地网页界面（仅监听 127.0.0.1）
   GnoixPair list                    列出已通过 USB 连接的 iOS 设备
   GnoixPair pair [--udid <UDID>] [-o <输出路径>]
-                                    新建独立 Classic 配对并导出 .mobiledevicepairing
+                                    新建独立 Classic 配对并导出 .mobiledevicepairing（需 USB 连接）
   GnoixPair read [--udid <UDID>] [-o <输出路径>]
                                     读取系统 usbmuxd 已保存的 Classic 配对并导出
   GnoixPair version                 查看版本号
@@ -133,27 +133,46 @@ func runList() {
 	}
 }
 
-func selectDevice(targetUDID string) usbmux.Device {
+// selectDevice picks the target device; when requireUSB is set (fresh pairing)
+// only devices attached through a USB cable are eligible.
+func selectDevice(targetUDID string, requireUSB bool) usbmux.Device {
 	devices, err := usbmux.ListDevices()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 		os.Exit(1)
 	}
 	if len(devices) == 0 {
-		fmt.Fprintln(os.Stderr, "未检测到通过 USB 连接的 iOS 设备，请插线并解锁屏幕后重试。")
+		fmt.Fprintln(os.Stderr, "未检测到已连接的 iOS 设备，请插线并解锁屏幕后重试。")
 		os.Exit(1)
 	}
-	if targetUDID == "" {
-		return devices[0]
-	}
-	for _, dev := range devices {
-		if dev.UDID == targetUDID {
-			return dev
+	var chosen *usbmux.Device
+	if targetUDID != "" {
+		for i := range devices {
+			if devices[i].UDID == targetUDID {
+				chosen = &devices[i]
+				break
+			}
 		}
+		if chosen == nil {
+			fmt.Fprintf(os.Stderr, "未找到 UDID=%s 的已连接设备。\n", targetUDID)
+			os.Exit(1)
+		}
+		if requireUSB && chosen.ConnectionType != "USB" {
+			fmt.Fprintf(os.Stderr, "设备 %s 当前为 %s 连接；新建配对需要通过 USB 数据线连接（Wi-Fi 设备请使用 read 读取已有配对）。\n", chosen.UDID, chosen.ConnectionType)
+			os.Exit(1)
+		}
+		return *chosen
 	}
-	fmt.Fprintf(os.Stderr, "未找到 UDID=%s 的已连接设备。\n", targetUDID)
-	os.Exit(1)
-	return usbmux.Device{}
+	if requireUSB {
+		for i := range devices {
+			if devices[i].ConnectionType == "USB" {
+				return devices[i]
+			}
+		}
+		fmt.Fprintln(os.Stderr, "未检测到通过 USB 数据线连接的 iOS 设备，请插线并解锁屏幕后重试（Wi-Fi 连接的设备请使用 read 读取已有配对）。")
+		os.Exit(1)
+	}
+	return devices[0]
 }
 
 func runPair(args []string) {
@@ -162,7 +181,7 @@ func runPair(args []string) {
 	outPath := fs.String("o", "", "输出文件路径（默认 <UDID>.mobiledevicepairing）")
 	_ = fs.Parse(args)
 
-	dev := selectDevice(*udid)
+	dev := selectDevice(*udid, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -182,7 +201,7 @@ func runRead(args []string) {
 	outPath := fs.String("o", "", "输出文件路径（默认 <UDID>.mobiledevicepairing）")
 	_ = fs.Parse(args)
 
-	dev := selectDevice(*udid)
+	dev := selectDevice(*udid, false)
 	res, err := lockdown.ReadSystemPairRecord(dev.UDID, dev.DeviceID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "读取失败：%v\n", err)

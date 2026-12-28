@@ -7,7 +7,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gnoixpair/internal/usbmux"
 )
+
+func TestFindDeviceByID(t *testing.T) {
+	devices := []usbmux.Device{
+		{DeviceID: 1, UDID: "a", ConnectionType: "USB"},
+		{DeviceID: 2, UDID: "b", ConnectionType: "Network"},
+	}
+	if got := findDeviceByID(devices, 2); got == nil || got.UDID != "b" {
+		t.Fatalf("findDeviceByID(2) = %#v", got)
+	}
+	if got := findDeviceByID(devices, 3); got != nil {
+		t.Fatalf("findDeviceByID(3) = %#v, want nil", got)
+	}
+}
 
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
@@ -168,8 +183,28 @@ func TestDownloadRequiresHeaderToken(t *testing.T) {
 	}
 }
 
+func TestPairRejectsNonUSBDevice(t *testing.T) {
+	s := newTestServer(t)
+	s.listDevices = func() ([]usbmux.Device, error) {
+		return []usbmux.Device{{DeviceID: 5, UDID: "wifi-udid", ConnectionType: "Network"}}, nil
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18492/api/pair", strings.NewReader(`{"deviceId":5,"udid":"wifi-udid"}`))
+	req.Header.Set("X-Gnoix-Token", s.Token())
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("network device /api/pair status = %d, want 400 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "USB") {
+		t.Fatalf("expected a USB hint in the error, got: %s", rec.Body.String())
+	}
+}
+
 func TestSecondJobRejectedWhileOneActive(t *testing.T) {
 	s := newTestServer(t)
+	s.listDevices = func() ([]usbmux.Device, error) {
+		return []usbmux.Device{{DeviceID: 1, UDID: "usb-udid", ConnectionType: "USB"}}, nil
+	}
 	first, err := s.startJob("connecting", "busy", "new_pair")
 	if err != nil {
 		t.Fatalf("startJob: %v", err)

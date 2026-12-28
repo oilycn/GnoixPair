@@ -11,7 +11,7 @@
 
 ## 下载预编译包
 
-前往 [GitHub Releases](https://github.com/oilycn/GnoixPair/releases) 下载对应平台的二进制文件（Windows 必须使用 v1.0.2 或更高版本，推荐 v1.0.3 或更高版本）：
+前往 [GitHub Releases](https://github.com/oilycn/GnoixPair/releases) 下载对应平台的二进制文件（Windows 必须使用 v1.0.2 或更高版本，推荐 v1.0.4 或更高版本）：
 
 - macOS（通用版）：`GnoixPair-darwin-universal`
 - macOS（Apple Silicon）：`GnoixPair-darwin-arm64`
@@ -29,7 +29,7 @@
 
 直接双击或终端运行对应平台二进制，工具仅监听 `127.0.0.1:18492` 并自动打开浏览器：
 
-- **新建独立配对并导出（推荐）**：生成独立的 `HostID` 与 RSA-2048 证书，在手机上点一次「信任」即可；配对成功后会把新记录写入本机 usbmuxd，作为当前电脑的有效配对记录，替换这台电脑原先的 Lockdown 配对记录。这样拔掉数据线再重新连接电脑时，Apple 服务不会把旧记录重新套回设备，避免几分钟或几小时后出现 `InvalidHostID`；
+- **新建独立配对并导出（推荐，必须通过 USB 数据线连接）**：生成独立的 `HostID` 与 RSA-2048 证书，在手机上点一次「信任」即可；配对成功后会把新记录写入本机 usbmuxd，作为当前电脑的有效配对记录，替换这台电脑原先的 Lockdown 配对记录。这样拔掉数据线再重新连接电脑时，Apple 服务不会把旧记录重新套回设备，避免几分钟或几小时后出现 `InvalidHostID`；
 - **读取本机已有配对**：直接导出系统 `usbmuxd` 已保存的配对记录，免重新点击信任；通过 Wi-Fi 出现在设备列表中的设备（连接类型显示 `Network`）请使用此项，工具会用系统已有记录建立会话来读取设备信息并校验导出。
 
 导出后会自动执行一次 `StartSession + 双向 TLS` 在线校验（同时用配对记录中的 `RootCertificate` 校验证书链），随后把新记录写入本机 usbmuxd 的活动配对记录。**如果保存本机配对记录失败，本次不会导出文件**，以免给出一个重新连接电脑后就会失效的配对文件；如果配对已成功但在线校验暂时失败，仍会保存并导出文件并明确标注「未完成在线校验」，不会丢失已经生成的凭证。
