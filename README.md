@@ -93,4 +93,4 @@ chmod +x scripts/build.sh
 - 下载 APK：https://update.gnoix.com/tools/GnoixPair-android.apk
 - 源码：本仓库 `android/` 目录，构建运行 `android/build.sh`（需 JDK 17 + Android SDK 34）
 - 许可证：MIT；唯一第三方依赖 ZXing core（Apache-2.0，仅用于二维码）
-- 注：`android/libs/zxing-core.jar` 与两个 PNG 资源为二进制文件，暂未随源码推送，构建前请自行补齐（ZXing core 可从 Maven Central 获取）
+- clone 后即可构建：图标/banner 为矢量 XML，ZXing core 由 `build.sh` 缺失时自动从 Maven Central 下载

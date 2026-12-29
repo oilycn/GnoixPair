@@ -51,5 +51,6 @@ TLS 校验、电视遥控器焦点、扫码下载。
 
 本项目以 [MIT License](LICENSE) 开源。
 
-唯一第三方依赖 `libs/zxing-core.jar` 为 [ZXing](https://github.com/zxing/zxing)
-core，仅用于二维码生成，遵循 Apache License 2.0。
+唯一第三方依赖为 [ZXing](https://github.com/zxing/zxing) core，仅用于二维码生成，
+遵循 Apache License 2.0；`build.sh` 会在缺失时自动从 Maven Central 下载到
+`libs/zxing-core.jar`，clone 后可直接构建。
