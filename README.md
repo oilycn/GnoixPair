@@ -85,3 +85,12 @@ chmod +x scripts/build.sh
 ## 致谢
 
 配对流程与交互参考了 [libimobiledevice/idevicepair](https://github.com/libimobiledevice/libimobiledevice) 与 [jkcoxson/idevice_pair](https://github.com/jkcoxson/idevice_pair)。
+
+## Android 版（GnoixPair Android）
+
+免电脑生成 Gnoix Classic Lockdown 配对文件（`.mobiledevicepairing`）的安卓版，手机与安卓电视（Android TV / Google TV）同一个 APK。安卓设备通过 USB OTG 连接 iPhone，扮演电脑的 usbmuxd 角色：App 内纯 Java 实现 usbmux 多路复用协议，直连 iPhone 的 lockdownd:62078，走与桌面版相同的配对流程（QueryType → 证书生成 → Pair 点「信任」→ StartSession + 双向 TLS 校验 → 导出配对文件）。
+
+- 下载 APK：https://update.gnoix.com/tools/GnoixPair-android.apk
+- 源码：本仓库 `android/` 目录，构建运行 `android/build.sh`（需 JDK 17 + Android SDK 34）
+- 许可证：MIT；唯一第三方依赖 ZXing core（Apache-2.0，仅用于二维码）
+- 注：`android/libs/zxing-core.jar` 与两个 PNG 资源为二进制文件，暂未随源码推送，构建前请自行补齐（ZXing core 可从 Maven Central 获取）
