@@ -29,6 +29,22 @@ public final class Lockdown {
         void onStage(String stage, String message);
     }
 
+    public static final String WIRELESS_LOCKDOWN_DOMAIN = "com.apple.mobile.wireless_lockdown";
+    public static final String ENABLE_WIFI_CONNECTIONS_KEY = "EnableWifiConnections";
+
+    public static final class WifiSyncResult {
+        public boolean enabled;
+        public boolean autoEnabled;
+        public String detail = "";
+    }
+
+    private static final class VerifyOutcome {
+        String detail = "";
+        Boolean wifiSyncEnabled;
+        boolean wifiSyncAutoEnabled;
+        String wifiSyncDetail = "";
+    }
+
     public static final class Result {
         public String udid = "";
         public String deviceName = "";
@@ -38,6 +54,15 @@ public final class Lockdown {
         public byte[] plistXml;
         public boolean hasEscrowBag;
         public String verifyDetail = "";
+        public Boolean wifiSyncEnabled;
+        public boolean wifiSyncAutoEnabled;
+        public String wifiSyncDetail = "";
+
+        // 仅保留在内存中，供配对完成后「一键开启 Wi-Fi 同步」复用当前凭证（不落盘）
+        String hostID = "";
+        String systemBUID = "";
+        byte[] hostCertDer;
+        PrivateKey hostPrivateKey;
     }
 
     private static final class Client {
@@ -101,12 +126,47 @@ public final class Lockdown {
         }
 
         Object getValue(String key) throws Exception {
+            return getValue("", key);
+        }
+
+        Object getValue(String domain, String key) throws Exception {
             Map<String, Object> req = mapOf("Request", "GetValue");
-            req.put("Key", key);
+            if (domain != null && !domain.isEmpty()) req.put("Domain", domain);
+            if (key != null && !key.isEmpty()) req.put("Key", key);
             Map<String, Object> resp = request(req, 8000);
             String err = Plist.asString(resp.get("Error"));
             if (!err.isEmpty()) throw new IOException("GetValue(" + key + ") 错误：" + err);
             return resp.get("Value");
+        }
+
+        void setValue(String domain, String key, Object value) throws Exception {
+            Map<String, Object> req = mapOf("Request", "SetValue");
+            if (domain != null && !domain.isEmpty()) req.put("Domain", domain);
+            if (key != null && !key.isEmpty()) req.put("Key", key);
+            req.put("Value", value);
+            Map<String, Object> resp = request(req, 8000);
+            String err = Plist.asString(resp.get("Error"));
+            if (!err.isEmpty()) throw new IOException("SetValue(" + key + ") 错误：" + err);
+        }
+
+        Boolean getWifiSyncEnabled() throws Exception {
+            try {
+                Object v = getValue(WIRELESS_LOCKDOWN_DOMAIN, ENABLE_WIFI_CONNECTIONS_KEY);
+                if (v instanceof Boolean) return (Boolean) v;
+                if (v instanceof Number) return ((Number) v).intValue() != 0;
+                return Boolean.FALSE;
+            } catch (IOException e) {
+                String msg = e.getMessage();
+                if (msg != null && msg.contains("MissingValue")) {
+                    return Boolean.FALSE;
+                }
+                throw e;
+            }
+        }
+
+        boolean enableWifiSync() throws Exception {
+            setValue(WIRELESS_LOCKDOWN_DOMAIN, ENABLE_WIFI_CONNECTIONS_KEY, Boolean.TRUE);
+            return Boolean.TRUE.equals(getWifiSyncEnabled());
         }
 
         String getString(String key) throws Exception {
@@ -277,15 +337,15 @@ public final class Lockdown {
             if (!wifiMac.isEmpty()) record.put("WiFiMACAddress", wifiMac);
             if (escrowBag != null) record.put("EscrowBag", escrowBag);
 
-            progress.onStage("verifying", "配对成功，正在用新生成的凭证验证 StartSession + 双向 TLS…");
-            String detail;
+            progress.onStage("verifying", "配对成功，正在用新生成的凭证验证 StartSession + 双向 TLS，并自动开启 Wi-Fi 同步…");
+            VerifyOutcome outcome = new VerifyOutcome();
             try {
-                detail = verifySessionTls(mux, hostID, systemBUID, bundle);
+                outcome = verifySessionTls(mux, hostID, systemBUID, bundle, true);
             } catch (Exception verifyError) {
                 // User already tapped Trust; never discard the credential.
-                detail = "配对已完成，但 TLS 校验未通过（" + verifyError.getMessage()
+                outcome.detail = "配对已完成，但 TLS 校验未通过（" + verifyError.getMessage()
                         + "）。配对文件仍已导出，可先导入 Gnoix 尝试使用";
-                progress.onStage("verifying", detail);
+                progress.onStage("verifying", outcome.detail);
             }
 
             Result result = new Result();
@@ -296,20 +356,108 @@ public final class Lockdown {
             result.fileName = safeFileName(udid) + ".mobiledevicepairing";
             result.plistXml = Plist.encode(record);
             result.hasEscrowBag = escrowBag != null;
-            result.verifyDetail = detail;
-            progress.onStage("done", detail);
+            result.verifyDetail = outcome.detail;
+            result.wifiSyncEnabled = outcome.wifiSyncEnabled;
+            result.wifiSyncAutoEnabled = outcome.wifiSyncAutoEnabled;
+            result.wifiSyncDetail = outcome.wifiSyncDetail;
+            result.hostID = hostID;
+            result.systemBUID = systemBUID;
+            result.hostCertDer = bundle.hostCertDer;
+            result.hostPrivateKey = bundle.hostPrivateKey;
+            progress.onStage("done", outcome.detail);
             return result;
         } finally {
             if (client != null) client.close();
         }
     }
 
-    private static String verifySessionTls(UsbMux mux, String hostID, String systemBUID,
-                                           Certs.Bundle bundle) throws Exception {
+    /** 复用配对完成后保留在内存中的凭证，通过 USB 单独检测并一键开启 Wi-Fi 同步 */
+    public static WifiSyncResult enableWifiSync(UsbMux mux, Result res) throws Exception {
+        if (res == null || res.hostID == null || res.hostID.isEmpty()
+                || res.hostCertDer == null || res.hostPrivateKey == null) {
+            throw new IOException("缺少当前会话配对凭证，请先完成配对");
+        }
+        Exception lastError = null;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            Client client = null;
+            try {
+                client = new Client(mux.connect(62078, 10000));
+                client.queryType();
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("Request", "StartSession");
+                req.put("HostID", res.hostID);
+                if (res.systemBUID != null && !res.systemBUID.isEmpty()) {
+                    req.put("SystemBUID", res.systemBUID);
+                }
+                Map<String, Object> resp = client.request(req, 10000);
+                String err = Plist.asString(resp.get("Error"));
+                if (!err.isEmpty()) throw new IOException("StartSession 被拒：" + err);
+                String sessionID = Plist.asString(resp.get("SessionID"));
+                boolean enableSsl = true;
+                Object sslVal = resp.get("EnableSessionSSL");
+                if (sslVal instanceof Boolean) enableSsl = (Boolean) sslVal;
+                if (enableSsl) {
+                    client.upgradeTls(res.hostCertDer, res.hostPrivateKey);
+                }
+                WifiSyncResult wifiRes = checkOrEnableWifiSync(client, true);
+                if (!sessionID.isEmpty()) {
+                    try {
+                        Map<String, Object> stop = new LinkedHashMap<>();
+                        stop.put("Request", "StopSession");
+                        stop.put("SessionID", sessionID);
+                        client.request(stop, 4000);
+                    } catch (Exception ignored) {}
+                }
+                if (!wifiRes.enabled) {
+                    throw new IOException(wifiRes.detail.isEmpty() ? "开启后复核仍未生效" : wifiRes.detail);
+                }
+                return wifiRes;
+            } catch (Exception e) {
+                lastError = e;
+                if (attempt < 2) Thread.sleep(800);
+            } finally {
+                if (client != null) client.close();
+            }
+        }
+        throw new IOException("开启 Wi-Fi 同步失败：" + (lastError != null ? lastError.getMessage() : "未知"));
+    }
+
+    private static WifiSyncResult checkOrEnableWifiSync(Client client, boolean autoEnable) {
+        WifiSyncResult r = new WifiSyncResult();
+        try {
+            Boolean current = client.getWifiSyncEnabled();
+            if (Boolean.TRUE.equals(current)) {
+                r.enabled = true;
+                r.autoEnabled = false;
+                r.detail = "Wi-Fi 同步：已开启（免 VPN 62078 就绪）";
+                return r;
+            }
+            if (!autoEnable) {
+                r.enabled = false;
+                r.detail = "Wi-Fi 同步：未开启";
+                return r;
+            }
+            boolean ok = client.enableWifiSync();
+            r.enabled = ok;
+            r.autoEnabled = ok;
+            r.detail = ok
+                    ? "Wi-Fi 同步：已自动开启（免 VPN 62078 就绪）"
+                    : "Wi-Fi 同步：写入后复核仍为关闭，可点下方按钮重试或用电脑勾选";
+            return r;
+        } catch (Exception e) {
+            r.enabled = false;
+            String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+            r.detail = "Wi-Fi 同步：未自动开启（" + msg + "）";
+            return r;
+        }
+    }
+
+    private static VerifyOutcome verifySessionTls(UsbMux mux, String hostID, String systemBUID,
+                                                  Certs.Bundle bundle, boolean autoEnableWifiSync) throws Exception {
         Exception lastError = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
-                return verifyOnce(mux, hostID, systemBUID, bundle);
+                return verifyOnce(mux, hostID, systemBUID, bundle, autoEnableWifiSync);
             } catch (Exception e) {
                 lastError = e;
                 Thread.sleep(1000);
@@ -318,8 +466,8 @@ public final class Lockdown {
         throw new IOException("校验失败（重试3次）：" + (lastError != null ? lastError.getMessage() : "未知"));
     }
 
-    private static String verifyOnce(UsbMux mux, String hostID, String systemBUID,
-                                     Certs.Bundle bundle) throws Exception {
+    private static VerifyOutcome verifyOnce(UsbMux mux, String hostID, String systemBUID,
+                                            Certs.Bundle bundle, boolean autoEnableWifiSync) throws Exception {
         String stage = "连接62078";
         Client client = null;
         try {
@@ -345,6 +493,7 @@ public final class Lockdown {
             stage = "TLS内读取DeviceName";
             Object devNameVal = client.getValue("DeviceName");
             String deviceName = devNameVal instanceof String ? (String) devNameVal : "";
+            WifiSyncResult wifiRes = checkOrEnableWifiSync(client, autoEnableWifiSync);
             if (!sessionID.isEmpty()) {
                 try {
                     Map<String, Object> stop = new LinkedHashMap<>();
@@ -353,7 +502,12 @@ public final class Lockdown {
                     client.request(stop, 4000);
                 } catch (Exception ignored) {}
             }
-            return "StartSession + 双向 TLS 校验通过（设备：" + deviceName + "）";
+            VerifyOutcome outcome = new VerifyOutcome();
+            outcome.detail = "StartSession + 双向 TLS 校验通过（设备：" + deviceName + "）";
+            outcome.wifiSyncEnabled = wifiRes.enabled;
+            outcome.wifiSyncAutoEnabled = wifiRes.autoEnabled;
+            outcome.wifiSyncDetail = wifiRes.detail;
+            return outcome;
         } catch (Exception e) {
             throw new IOException("[" + stage + "] " + e.getMessage());
         } finally {

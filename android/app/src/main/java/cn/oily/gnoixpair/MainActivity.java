@@ -52,7 +52,9 @@ public class MainActivity extends Activity {
     private UsbManager usbManager;
     private TextView statusView;
     private TextView deviceView;
+    private TextView wifiSyncView;
     private Button pairButton;
+    private Button wifiSyncButton;
     private Button shareButton;
     private Button saveButton;
     private Button lanButton;
@@ -61,6 +63,7 @@ public class MainActivity extends Activity {
 
     private UsbDevice pendingDevice;
     private volatile boolean pairing;
+    private volatile boolean enablingWifiSync;
     private Lockdown.Result lastResult;
     private LanServer lanServer;
 
@@ -91,6 +94,9 @@ public class MainActivity extends Activity {
                     pendingDevice = null;
                     deviceView.setText("未检测到 iPhone");
                     setButtonEnabled(pairButton, false);
+                    if (wifiSyncButton != null && wifiSyncButton.getVisibility() == View.VISIBLE) {
+                        setButtonEnabled(wifiSyncButton, false);
+                    }
                     if (!pairing) setStatus("iPhone 已断开。");
                 }
             }
@@ -218,6 +224,17 @@ public class MainActivity extends Activity {
         deviceView.setPadding(0, dp(20), 0, 0);
         root.addView(deviceView);
 
+        wifiSyncView = new TextView(this);
+        wifiSyncView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        wifiSyncView.setTypeface(Typeface.DEFAULT_BOLD);
+        wifiSyncView.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams wifiLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        wifiLp.topMargin = dp(8);
+        wifiSyncView.setLayoutParams(wifiLp);
+        wifiSyncView.setVisibility(View.GONE);
+        root.addView(wifiSyncView);
+
         statusView = new TextView(this);
         statusView.setText("等待连接 iPhone…");
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
@@ -233,6 +250,11 @@ public class MainActivity extends Activity {
         setButtonEnabled(pairButton, false);
         pairButton.setOnClickListener(v -> startPairing());
         root.addView(pairButton);
+
+        wifiSyncButton = makeButton("一键开启 Wi-Fi 同步");
+        wifiSyncButton.setVisibility(View.GONE);
+        wifiSyncButton.setOnClickListener(v -> enableWifiSyncNow());
+        root.addView(wifiSyncButton);
 
         shareButton = makeButton("分享配对文件");
         shareButton.setVisibility(View.GONE);
@@ -266,7 +288,8 @@ public class MainActivity extends Activity {
         root.addView(lanUrlView);
 
         TextView note = new TextView(this);
-        note.setText("\n说明：配对文件含私钥，请只发给自己的 iPhone，不要公开分享。\n"
+        note.setText("\n说明：配对成功后会自动检测并开启 iPhone Wi-Fi 同步（免 VPN 直连必需）。\n"
+                + "配对文件含私钥，请只发给自己的 iPhone，不要公开分享。\n"
                 + "导入路径：Gnoix → 设置 → AutoSign → 设备配对凭证。\n"
                 + "之后 iPhone 若连电脑重新配对过，这份文件可能失效，重新生成即可。");
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -324,6 +347,10 @@ public class MainActivity extends Activity {
                 + ":" + Integer.toHexString(device.getProductId()) + "）");
         pairButton.setText("开始配对");
         setButtonEnabled(pairButton, !pairing);
+        if (lastResult != null && !Boolean.TRUE.equals(lastResult.wifiSyncEnabled)
+                && wifiSyncButton != null && wifiSyncButton.getVisibility() == View.VISIBLE) {
+            setButtonEnabled(wifiSyncButton, !enablingWifiSync);
+        }
         setStatus("就绪。确认 iPhone 已解锁，然后点「开始配对」。");
         pairButton.requestFocus();
     }
@@ -340,10 +367,65 @@ public class MainActivity extends Activity {
         return buid;
     }
 
+    private void updateWifiSyncBadge(Boolean enabled, String detail) {
+        if (wifiSyncView == null) return;
+        if (detail == null || detail.isEmpty()) {
+            wifiSyncView.setVisibility(View.GONE);
+            return;
+        }
+        wifiSyncView.setVisibility(View.VISIBLE);
+        wifiSyncView.setText(detail);
+        if (Boolean.TRUE.equals(enabled)) {
+            wifiSyncView.setTextColor(0xFF7EE787);
+            wifiSyncView.setBackground(roundedBg(0xFF12261E, 0xFF238636));
+        } else {
+            wifiSyncView.setTextColor(0xFFF0B429);
+            wifiSyncView.setBackground(roundedBg(0xFF2D210B, 0xFF9E6A03));
+        }
+    }
+
+    private void enableWifiSyncNow() {
+        if (enablingWifiSync || pairing || lastResult == null || pendingDevice == null) return;
+        enablingWifiSync = true;
+        setButtonEnabled(wifiSyncButton, false);
+        setStatus("正在通过 USB 开启 iPhone Wi-Fi 同步…");
+        final UsbDevice device = pendingDevice;
+        final Lockdown.Result targetResult = lastResult;
+        new Thread(() -> {
+            UsbMux mux = null;
+            try {
+                mux = UsbMux.open(usbManager, device);
+                Lockdown.WifiSyncResult wifiRes = Lockdown.enableWifiSync(mux, targetResult);
+                targetResult.wifiSyncEnabled = wifiRes.enabled;
+                targetResult.wifiSyncAutoEnabled = wifiRes.autoEnabled;
+                targetResult.wifiSyncDetail = wifiRes.detail;
+                runOnUiThread(() -> {
+                    enablingWifiSync = false;
+                    updateWifiSyncBadge(wifiRes.enabled, wifiRes.detail);
+                    wifiSyncButton.setVisibility(wifiRes.enabled ? View.GONE : View.VISIBLE);
+                    setButtonEnabled(wifiSyncButton, !wifiRes.enabled && pendingDevice != null);
+                    setStatus(wifiRes.detail + "\n现在可将配对文件发到 iPhone 并导入 Gnoix。");
+                });
+            } catch (Exception e) {
+                final String message = e.getMessage() != null ? e.getMessage() : e.toString();
+                runOnUiThread(() -> {
+                    enablingWifiSync = false;
+                    setButtonEnabled(wifiSyncButton, pendingDevice != null);
+                    updateWifiSyncBadge(Boolean.FALSE, "Wi-Fi 同步：未开启（可重试）");
+                    setStatus("一键开启 Wi-Fi 同步失败：" + message);
+                });
+            } finally {
+                if (mux != null) mux.close();
+            }
+        }, "wifi-sync").start();
+    }
+
     private void startPairing() {
         if (pairing || pendingDevice == null) return;
         pairing = true;
         setButtonEnabled(pairButton, false);
+        wifiSyncView.setVisibility(View.GONE);
+        wifiSyncButton.setVisibility(View.GONE);
         shareButton.setVisibility(View.GONE);
         saveButton.setVisibility(View.GONE);
         lanButton.setVisibility(View.GONE);
@@ -365,13 +447,30 @@ public class MainActivity extends Activity {
                     setButtonEnabled(pairButton, true);
                     deviceView.setText("配对成功：" + result.deviceName
                             + "（" + result.productType + "，iOS " + result.productVersion + "）");
+                    String wifiBadgeText = result.wifiSyncDetail.isEmpty()
+                            ? (Boolean.TRUE.equals(result.wifiSyncEnabled)
+                                ? "Wi-Fi 同步：已开启（免 VPN 62078 就绪）"
+                                : "Wi-Fi 同步：未检测（可点下方按钮一键开启）")
+                            : result.wifiSyncDetail;
+                    updateWifiSyncBadge(result.wifiSyncEnabled, wifiBadgeText);
+                    if (Boolean.TRUE.equals(result.wifiSyncEnabled)) {
+                        wifiSyncButton.setVisibility(View.GONE);
+                    } else {
+                        wifiSyncButton.setVisibility(View.VISIBLE);
+                        setButtonEnabled(wifiSyncButton, pendingDevice != null);
+                    }
                     setStatus("配对文件已生成：" + result.fileName
                             + (result.verifyDetail.isEmpty() ? "" : "\n" + result.verifyDetail)
+                            + (result.wifiSyncDetail.isEmpty() ? "" : "\n" + result.wifiSyncDetail)
                             + "\n请选择下面的方式把文件发到 iPhone 并导入 Gnoix。");
                     shareButton.setVisibility(View.VISIBLE);
                     saveButton.setVisibility(View.VISIBLE);
                     lanButton.setVisibility(View.VISIBLE);
-                    shareButton.requestFocus();
+                    if (Boolean.TRUE.equals(result.wifiSyncEnabled)) {
+                        shareButton.requestFocus();
+                    } else {
+                        wifiSyncButton.requestFocus();
+                    }
                 });
             } catch (Exception e) {
                 final String message = e.getMessage() != null ? e.getMessage() : e.toString();

@@ -33,8 +33,8 @@ else
   ANDROID_JAR="$(find "$SDK/platforms" -mindepth 2 -maxdepth 2 -name android.jar | sort -V | tail -n 1)"
 fi
 
-VERSION_NAME="${VERSION_NAME:-1.0.9}"
-VERSION_CODE="${VERSION_CODE:-9}"
+VERSION_NAME="${VERSION_NAME:-1.0.10}"
+VERSION_CODE="${VERSION_CODE:-10}"
 
 echo "Using JAVA_HOME=${JAVA_HOME:-<unset>}"
 echo "Using BUILD_TOOLS=$BUILD_TOOLS"
