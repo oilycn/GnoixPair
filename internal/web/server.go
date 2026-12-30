@@ -31,19 +31,21 @@ const (
 
 // Job represents an asynchronous pairing or export operation stored in memory only.
 type Job struct {
-	ID           string    `json:"id"`
-	Status       string    `json:"status"` // "running" | "waiting_trust" | "verifying" | "done" | "error"
-	Stage        string    `json:"stage"`
-	Message      string    `json:"message"`
-	FileName     string    `json:"fileName,omitempty"`
-	DownloadURL  string    `json:"downloadUrl,omitempty"`
-	VerifiedTLS  bool      `json:"verifiedTls"`
-	VerifyDetail string    `json:"verifyDetail,omitempty"`
-	UDID         string    `json:"udid,omitempty"`
-	DeviceName   string    `json:"deviceName,omitempty"`
-	HostID       string    `json:"hostId,omitempty"`
-	Source       string    `json:"source,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
+	ID              string    `json:"id"`
+	Status          string    `json:"status"` // "running" | "waiting_trust" | "verifying" | "done" | "error"
+	Stage           string    `json:"stage"`
+	Message         string    `json:"message"`
+	FileName        string    `json:"fileName,omitempty"`
+	DownloadURL     string    `json:"downloadUrl,omitempty"`
+	VerifiedTLS     bool      `json:"verifiedTls"`
+	VerifyDetail    string    `json:"verifyDetail,omitempty"`
+	WifiSyncEnabled *bool     `json:"wifiSyncEnabled"`
+	WifiSyncDetail  string    `json:"wifiSyncDetail,omitempty"`
+	UDID            string    `json:"udid,omitempty"`
+	DeviceName      string    `json:"deviceName,omitempty"`
+	HostID          string    `json:"hostId,omitempty"`
+	Source          string    `json:"source,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
 
 	plistXML []byte
 }
@@ -152,6 +154,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/devices", s.withAuth(s.handleDevices))
 	s.mux.HandleFunc("/api/pair", s.withAuth(s.handlePair))
 	s.mux.HandleFunc("/api/read-existing", s.withAuth(s.handleReadExisting))
+	s.mux.HandleFunc("/api/wifi-sync", s.withAuth(s.handleWifiSync))
 	s.mux.HandleFunc("/api/jobs/", s.withAuth(s.handleJobStatus))
 	s.mux.HandleFunc("/api/download/", s.withAuth(s.handleDownload))
 }
@@ -318,6 +321,51 @@ func (s *Server) handleReadExisting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"jobId": job.ID})
 }
 
+func (s *Server) handleWifiSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "仅支持 POST"})
+		return
+	}
+	var req pairRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	udid := strings.TrimSpace(req.UDID)
+	if req.DeviceID <= 0 || udid == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少有效的 deviceId 或 udid"})
+		return
+	}
+	devices, err := s.listDevices()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无法列出已连接设备：" + err.Error()})
+		return
+	}
+	target := findDeviceByID(devices, req.DeviceID)
+	if target == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "设备未连接或已断开，请重新插线并刷新设备列表"})
+		return
+	}
+	if target.ConnectionType != "USB" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "开启 Wi-Fi 同步需要通过 USB 数据线连接设备"})
+		return
+	}
+	enabled, detail, err := lockdown.EnableWifiSync(req.DeviceID, udid)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":              false,
+			"wifiSyncEnabled": enabled,
+			"detail":          detail,
+			"error":           err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"wifiSyncEnabled": enabled,
+		"detail":          detail,
+	})
+}
+
 func (s *Server) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "仅支持 GET"})
@@ -455,6 +503,8 @@ func (s *Server) finishJobWithResult(id string, res *lockdown.ExportResult) {
 	job.DownloadURL = fmt.Sprintf("/api/download/%s", id)
 	job.VerifiedTLS = res.VerifiedTLS
 	job.VerifyDetail = res.VerifyDetail
+	job.WifiSyncEnabled = res.WifiSyncEnabled
+	job.WifiSyncDetail = res.WifiSyncDetail
 	job.UDID = res.UDID
 	job.DeviceName = res.DeviceName
 	job.HostID = res.HostID

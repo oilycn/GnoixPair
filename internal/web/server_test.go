@@ -253,3 +253,31 @@ func TestPruneOldJobsZeroesSecretsAndCapsSize(t *testing.T) {
 		t.Fatal("oldest finished job should be evicted first")
 	}
 }
+
+func TestWifiSyncRequiresAuthAndUSBDevice(t *testing.T) {
+	s := newTestServer(t)
+	s.listDevices = func() ([]usbmux.Device, error) {
+		return []usbmux.Device{{DeviceID: 5, UDID: "wifi-udid", ConnectionType: "Network"}}, nil
+	}
+
+	// Missing token -> 403
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18492/api/wifi-sync", strings.NewReader(`{"deviceId":5,"udid":"wifi-udid"}`))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated /api/wifi-sync status = %d, want 403", rec.Code)
+	}
+
+	// Network device -> 400
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18492/api/wifi-sync", strings.NewReader(`{"deviceId":5,"udid":"wifi-udid"}`))
+	req.Header.Set("X-Gnoix-Token", s.Token())
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("network device /api/wifi-sync status = %d, want 400 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "USB") {
+		t.Fatalf("expected USB hint in error, got: %s", rec.Body.String())
+	}
+}

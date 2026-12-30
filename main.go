@@ -17,7 +17,7 @@ import (
 	"gnoixpair/internal/web"
 )
 
-const version = "1.0.4"
+const version = "1.0.5"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -33,6 +33,8 @@ func main() {
 		runPair(os.Args[2:])
 	case "read":
 		runRead(os.Args[2:])
+	case "wifi-sync":
+		runWifiSync(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("GnoixPair %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -56,6 +58,8 @@ func printUsage() {
                                     新建独立 Classic 配对并导出 .mobiledevicepairing（需 USB 连接）
   GnoixPair read [--udid <UDID>] [-o <输出路径>]
                                     读取系统 usbmuxd 已保存的 Classic 配对并导出
+  GnoixPair wifi-sync [--udid <UDID>]
+                                    通过 USB 一键开启设备的 Wi-Fi 同步（EnableWifiConnections）
   GnoixPair version                 查看版本号
 `, version)
 }
@@ -121,12 +125,20 @@ func runList() {
 		if info.HasSystemPairing {
 			pairedText = "系统已有 Classic 配对"
 		}
+		wifiText := "Wi-Fi 同步: 未知"
+		if info.WifiSyncEnabled != nil {
+			if *info.WifiSyncEnabled {
+				wifiText = "Wi-Fi 同步: 已开启"
+			} else {
+				wifiText = "Wi-Fi 同步: 未开启"
+			}
+		}
 		name := info.Name
 		if name == "" {
 			name = "（未读取到名称，请解锁屏幕）"
 		}
-		fmt.Printf("[%d] %s | %s | iOS %s | %s | %s | %s\n",
-			i+1, name, info.ProductType, info.ProductVersion, info.ConnectionType, pairedText, info.UDID)
+		fmt.Printf("[%d] %s | %s | iOS %s | %s | %s | %s | %s\n",
+			i+1, name, info.ProductType, info.ProductVersion, info.ConnectionType, pairedText, wifiText, info.UDID)
 		if info.ProbeError != "" {
 			fmt.Printf("    提示: %s\n", info.ProbeError)
 		}
@@ -210,6 +222,25 @@ func runRead(args []string) {
 	writeResult(res, *outPath)
 }
 
+func runWifiSync(args []string) {
+	fs := flag.NewFlagSet("wifi-sync", flag.ExitOnError)
+	udid := fs.String("udid", "", "目标设备 UDID（留空默认第一台 USB 设备）")
+	_ = fs.Parse(args)
+
+	dev := selectDevice(*udid, true)
+	enabled, detail, err := lockdown.EnableWifiSync(dev.DeviceID, dev.UDID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "开启 Wi-Fi 同步失败：%v\n", err)
+		os.Exit(1)
+	}
+	if enabled {
+		fmt.Printf("%s (%s)\n", detail, dev.UDID)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s (%s)\n", detail, dev.UDID)
+		os.Exit(1)
+	}
+}
+
 func writeResult(res *lockdown.ExportResult, outPath string) {
 	target := outPath
 	if target == "" {
@@ -224,6 +255,9 @@ func writeResult(res *lockdown.ExportResult, outPath string) {
 		fmt.Printf("TLS 校验：通过 — %s\n", res.VerifyDetail)
 	} else {
 		fmt.Fprintf(os.Stderr, "警告：TLS 校验未通过 — %s\n", res.VerifyDetail)
+	}
+	if res.WifiSyncDetail != "" {
+		fmt.Printf("%s\n", res.WifiSyncDetail)
 	}
 }
 

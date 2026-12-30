@@ -164,6 +164,8 @@
     }
     .tag-ok { background: var(--ok-bg); color: var(--ok-text); }
     .tag-warn { background: var(--warn-bg); color: var(--warn-text); }
+    .tag-muted { background: rgba(128,128,128,0.14); color: var(--muted); }
+    .device-tags { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
     .banner {
       border-radius: 12px;
       padding: 14px 16px;
@@ -336,6 +338,11 @@
         const sysTag = d.hasSystemPairing
           ? `<span class="tag tag-ok">系统已存 Classic 配对</span>`
           : `<span class="tag tag-warn">系统无 Classic 配对</span>`;
+        const wifiTag = d.wifiSyncEnabled === true
+          ? `<span class="tag tag-ok">Wi-Fi 同步：已开启</span>`
+          : d.wifiSyncEnabled === false
+            ? `<span class="tag tag-warn">Wi-Fi 同步：未开启</span>`
+            : `<span class="tag tag-muted">Wi-Fi 同步：配对后检测</span>`;
         const probeNote = d.probeError
           ? `<div class="banner banner-warn">读取设备信息提示：${escapeHTML(d.probeError)}（仍可尝试新建独立配对）</div>`
           : "";
@@ -343,6 +350,10 @@
         const isUSB = (d.connectionType || "USB") === "USB";
         const pairDisabled = (jobRunning || !isUSB) ? "disabled" : "";
         const pairTitle = isUSB ? "" : `title="Wi-Fi 连接的设备使用系统已有配对，请点击「读取本机已有配对」"`;
+        const showWifiBtn = isUSB && d.hasSystemPairing && d.wifiSyncEnabled !== true;
+        const wifiBtn = showWifiBtn
+          ? `<button class="btn-secondary" ${disabled} data-action="wifi-sync" data-device-id="${deviceId}" data-udid="${escapeHTML(d.udid)}">一键开启 Wi-Fi 同步</button>`
+          : "";
         return `
           <div class="device">
             <div class="device-top">
@@ -351,12 +362,13 @@
                 <div class="device-meta">${escapeHTML(model || "等待解锁读取")} · ${escapeHTML(d.connectionType || "USB")}</div>
                 <div class="device-meta">UDID: ${escapeHTML(d.udid)}</div>
               </div>
-              <div>${sysTag}</div>
+              <div class="device-tags">${sysTag}${wifiTag}</div>
             </div>
             ${probeNote}
             <div class="device-actions">
               <button class="btn-primary" ${pairDisabled} ${pairTitle} data-action="pair" data-device-id="${deviceId}" data-udid="${escapeHTML(d.udid)}">新建独立配对并导出（推荐）</button>
               <button class="btn-secondary" ${disabled} ${d.hasSystemPairing ? "" : "disabled"} data-action="read" data-device-id="${deviceId}" data-udid="${escapeHTML(d.udid)}">读取本机已有配对</button>
+              ${wifiBtn}
             </div>
           </div>`;
       }).join("");
@@ -369,7 +381,38 @@
       const udid = btn.dataset.udid || "";
       if (btn.dataset.action === "pair") launchJob("/api/pair", { deviceId, udid });
       else if (btn.dataset.action === "read") launchJob("/api/read-existing", { deviceId, udid });
+      else if (btn.dataset.action === "wifi-sync") enableWifiSync(deviceId, udid, btn);
     });
+
+    async function enableWifiSync(deviceId, udid, btn) {
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "正在开启 Wi-Fi 同步...";
+      const card = document.getElementById("jobCard");
+      const content = document.getElementById("jobContent");
+      card.style.display = "block";
+      content.innerHTML = `<div class="banner banner-warn"><div><span class="spinner"></span>正在通过 USB 开启 iPhone Wi-Fi 同步...</div></div>`;
+      try {
+        const res = await fetch("/api/wifi-sync", {
+          method: "POST",
+          headers: apiHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ deviceId, udid })
+        });
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok || !data.ok) {
+          content.innerHTML = `<div class="banner banner-err"><strong>开启 Wi-Fi 同步失败</strong><div>${escapeHTML(data.error || data.detail || ("HTTP " + res.status))}</div></div>`;
+        } else {
+          content.innerHTML = `<div class="banner banner-ok"><strong>Wi-Fi 同步已就绪</strong><div>${escapeHTML(data.detail || "Wi-Fi 同步：已开启（免 VPN 62078 就绪）")}</div></div>`;
+        }
+        await loadDevices();
+      } catch (e) {
+        content.innerHTML = `<div class="banner banner-err"><strong>请求失败</strong><div>${escapeHTML(e.message)}</div></div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    }
 
     document.getElementById("jobContent").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-action='download']");
@@ -497,9 +540,16 @@
       if (job.status === "done") {
         const cls = job.verifiedTls ? "banner-ok" : "banner-warn";
         const badge = job.verifiedTls ? "StartSession + 双向 TLS 校验通过" : "已导出（未完成在线 TLS 校验）";
+        let wifiBlock = "";
+        if (job.wifiSyncEnabled === true) {
+          wifiBlock = `<div><strong>Wi-Fi 同步：</strong>${escapeHTML(job.wifiSyncDetail || "已开启（免 VPN 62078 就绪）")}</div>`;
+        } else if (job.wifiSyncEnabled === false) {
+          wifiBlock = `<div><strong>Wi-Fi 同步：</strong>${escapeHTML(job.wifiSyncDetail || "未开启")}（可在上方设备卡片点击「一键开启 Wi-Fi 同步」）</div>`;
+        }
         content.innerHTML = `<div class="banner ${cls}">
           <div><strong>${escapeHTML(badge)}</strong></div>
           <div>${escapeHTML(job.verifyDetail || job.message)}</div>
+          ${wifiBlock}
           <div class="download-row">
             <code>${escapeHTML(job.fileName)}</code>
             <button type="button" class="download-link" data-action="download" data-file-name="${escapeHTML(job.fileName)}">下载配对文件</button>

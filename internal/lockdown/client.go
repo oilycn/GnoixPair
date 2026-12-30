@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	LockdownPort = 62078
-	clientLabel  = "GnoixPair"
+	LockdownPort           = 62078
+	clientLabel            = "GnoixPair"
+	wirelessLockdownDomain = "com.apple.mobile.wireless_lockdown"
+	enableWifiSyncKey      = "EnableWifiConnections"
 
 	// probeTimeout bounds the whole metadata probe of a single device, similar
 	// to idevice_pair's DESCRIBE_TIMEOUT (4s).
@@ -43,24 +45,35 @@ type DeviceInfo struct {
 	ProductType      string `json:"productType"`
 	ProductVersion   string `json:"productVersion"`
 	HasSystemPairing bool   `json:"hasSystemPairing"`
+	WifiSyncEnabled  *bool  `json:"wifiSyncEnabled"`
+	WifiSyncDetail   string `json:"wifiSyncDetail,omitempty"`
 	ConnectionType   string `json:"connectionType"`
 	ProbeError       string `json:"probeError,omitempty"`
 }
 
 // ExportResult contains the exported Classic Lockdown pairing file and verification summary.
 type ExportResult struct {
-	UDID           string
-	DeviceName     string
-	ProductType    string
-	ProductVersion string
-	HostID         string
-	SystemBUID     string
-	FileName       string
-	PlistXML       []byte
-	VerifiedTLS    bool
-	VerifyDetail   string
-	HasEscrowBag   bool
-	Source         string // "new_pair" | "system_record"
+	UDID            string
+	DeviceName      string
+	ProductType     string
+	ProductVersion  string
+	HostID          string
+	SystemBUID      string
+	FileName        string
+	PlistXML        []byte
+	VerifiedTLS     bool
+	VerifyDetail    string
+	WifiSyncEnabled *bool
+	WifiSyncDetail  string
+	HasEscrowBag    bool
+	Source          string // "new_pair" | "system_record"
+}
+
+type verifyOutcome struct {
+	verified        bool
+	detail          string
+	wifiSyncEnabled *bool
+	wifiSyncDetail  string
 }
 
 // Client speaks Apple's lockdownd plist protocol (4-byte BE length + XML plist).
@@ -187,6 +200,99 @@ func (c *Client) GetValue(domain, key string) (any, error) {
 		return nil, fmt.Errorf("GetValue(%s) 错误：%s", key, errStr)
 	}
 	return resp["Value"], nil
+}
+
+func (c *Client) SetValue(domain, key string, value any) error {
+	req := map[string]any{
+		"Request": "SetValue",
+		"Value":   value,
+	}
+	if domain != "" {
+		req["Domain"] = domain
+	}
+	if key != "" {
+		req["Key"] = key
+	}
+	resp, err := c.Request(req, 8*time.Second)
+	if err != nil {
+		return err
+	}
+	if errStr := asString(resp["Error"]); errStr != "" {
+		return fmt.Errorf("SetValue(%s) 错误：%s", key, errStr)
+	}
+	return nil
+}
+
+// GetWifiSyncEnabled queries com.apple.mobile.wireless_lockdown / EnableWifiConnections.
+// MissingValue means Wi-Fi sync has never been enabled on this device.
+func (c *Client) GetWifiSyncEnabled() (bool, error) {
+	req := map[string]any{
+		"Request": "GetValue",
+		"Domain":  wirelessLockdownDomain,
+		"Key":     enableWifiSyncKey,
+	}
+	resp, err := c.Request(req, 8*time.Second)
+	if err != nil {
+		return false, err
+	}
+	if errStr := asString(resp["Error"]); errStr != "" {
+		if strings.Contains(errStr, "MissingValue") {
+			return false, nil
+		}
+		return false, fmt.Errorf("GetValue(%s) 错误：%s", enableWifiSyncKey, errStr)
+	}
+	switch v := resp["Value"].(type) {
+	case bool:
+		return v, nil
+	case int64:
+		return v != 0, nil
+	case uint64:
+		return v != 0, nil
+	case int:
+		return v != 0, nil
+	default:
+		return false, nil
+	}
+}
+
+// SetWifiSyncEnabled writes EnableWifiConnections and reads it back to confirm.
+func (c *Client) SetWifiSyncEnabled(enabled bool) error {
+	if err := c.SetValue(wirelessLockdownDomain, enableWifiSyncKey, enabled); err != nil {
+		return err
+	}
+	got, err := c.GetWifiSyncEnabled()
+	if err != nil {
+		return err
+	}
+	if got != enabled {
+		return fmt.Errorf("写入 Wi-Fi 同步开关后复核仍为 %v", got)
+	}
+	return nil
+}
+
+func checkOrEnableWifiSync(c *Client, autoEnable bool) (*bool, string) {
+	enabled, err := c.GetWifiSyncEnabled()
+	if err != nil {
+		if !autoEnable {
+			return nil, fmt.Sprintf("Wi-Fi 同步：探测失败（%v）", err)
+		}
+		f := false
+		return &f, fmt.Sprintf("Wi-Fi 同步：未自动开启（%v）", err)
+	}
+	if enabled {
+		t := true
+		return &t, "Wi-Fi 同步：已开启（免 VPN 62078 就绪）"
+	}
+	if !autoEnable {
+		f := false
+		return &f, "Wi-Fi 同步：未开启"
+	}
+	if err := c.SetWifiSyncEnabled(true); err != nil {
+		f := false
+		return &f, fmt.Sprintf("Wi-Fi 同步：未自动开启（%v）", err)
+	}
+	t := true
+	return &t, "Wi-Fi 同步：已自动开启（免 VPN 62078 就绪）"
 }
 
 // UpgradeTLS upgrades the lockdownd connection to mutually authenticated TLS.
@@ -423,14 +529,18 @@ func ProbeDeviceInfo(dev usbmux.Device) DeviceInfo {
 		info.ProbeError = err.Error()
 		return info
 	}
+	sessionStarted := false
 	if dev.ConnectionType != "USB" && hasLockdownKeys(record) {
 		sessionID, _, sessErr := c.startSessionWithRecord(record)
 		if sessErr != nil {
 			info.ProbeError = sessErr.Error()
-		} else if sessionID != "" {
-			defer func() {
-				_, _ = c.Request(map[string]any{"Request": "StopSession", "SessionID": sessionID}, 2*time.Second)
-			}()
+		} else {
+			sessionStarted = true
+			if sessionID != "" {
+				defer func() {
+					_, _ = c.Request(map[string]any{"Request": "StopSession", "SessionID": sessionID}, 2*time.Second)
+				}()
+			}
 		}
 	}
 	readString := func(key string, dst *string, reportError bool) {
@@ -450,6 +560,32 @@ func ProbeDeviceInfo(dev usbmux.Device) DeviceInfo {
 	readString("ProductVersion", &info.ProductVersion, true)
 	// UDID already comes from usbmuxd; a failure here is not worth a warning.
 	readString("UniqueDeviceID", &info.UDID, false)
+
+	// Detect Wi-Fi sync status silently (never pollute ProbeError if old record is stale).
+	if sessionStarted {
+		if enabled, wErr := c.GetWifiSyncEnabled(); wErr == nil {
+			info.WifiSyncEnabled = &enabled
+			if enabled {
+				info.WifiSyncDetail = "Wi-Fi 同步：已开启"
+			} else {
+				info.WifiSyncDetail = "Wi-Fi 同步：未开启"
+			}
+		}
+	} else if dev.ConnectionType == "USB" && hasLockdownKeys(record) {
+		if sessionID, _, sessErr := c.startSessionWithRecord(record); sessErr == nil {
+			if enabled, wErr := c.GetWifiSyncEnabled(); wErr == nil {
+				info.WifiSyncEnabled = &enabled
+				if enabled {
+					info.WifiSyncDetail = "Wi-Fi 同步：已开启"
+				} else {
+					info.WifiSyncDetail = "Wi-Fi 同步：未开启"
+				}
+			}
+			if sessionID != "" {
+				_, _ = c.Request(map[string]any{"Request": "StopSession", "SessionID": sessionID}, 2*time.Second)
+			}
+		}
+	}
 	return info
 }
 
@@ -460,6 +596,7 @@ type pairDeps struct {
 	readBUID   func() (string, error)
 	saveRecord func(deviceID int, udid string, recordXML []byte) error
 	verify     func(deviceID int, record map[string]any) (bool, string)
+	verifyFull func(deviceID int, record map[string]any) verifyOutcome
 	trustWait  time.Duration
 	retryDelay time.Duration
 }
@@ -469,7 +606,9 @@ func defaultPairDeps() pairDeps {
 		dial:       DialUSB,
 		readBUID:   usbmux.ReadBUID,
 		saveRecord: usbmux.SavePairRecord,
-		verify:     verifySessionTLS,
+		verifyFull: func(deviceID int, record map[string]any) verifyOutcome {
+			return verifySessionTLSWithOptions(deviceID, record, true)
+		},
 	}
 }
 
@@ -673,8 +812,14 @@ func pairAndExport(ctx context.Context, deviceID int, deps pairDeps, onProgress 
 		return nil, fmt.Errorf("编码配对 plist 失败：%w", err)
 	}
 
-	report("verifying", "配对成功，正在用新生成的凭证验证 StartSession + 双向 TLS...")
-	verified, detail := deps.verify(deviceID, record)
+	report("verifying", "配对成功，正在用新生成的凭证验证 StartSession + 双向 TLS，并自动开启 Wi-Fi 同步...")
+	var vo verifyOutcome
+	if deps.verifyFull != nil {
+		vo = deps.verifyFull(deviceID, record)
+	} else if deps.verify != nil {
+		vo.verified, vo.detail = deps.verify(deviceID, record)
+	}
+	verified, detail := vo.verified, vo.detail
 	if verified {
 		report("saving", "配对成功，正在写入本机 usbmuxd 活动配对记录...")
 	} else {
@@ -699,18 +844,20 @@ func pairAndExport(ctx context.Context, deviceID int, deps pairDeps, onProgress 
 
 	fileName := safeFileName(udid) + ".mobiledevicepairing"
 	return &ExportResult{
-		UDID:           udid,
-		DeviceName:     name,
-		ProductType:    productType,
-		ProductVersion: productVersion,
-		HostID:         hostID,
-		SystemBUID:     systemBUID,
-		FileName:       fileName,
-		PlistXML:       xmlBytes,
-		VerifiedTLS:    verified,
-		VerifyDetail:   verifyDetail,
-		HasEscrowBag:   len(escrowBag) > 0,
-		Source:         "new_pair",
+		UDID:            udid,
+		DeviceName:      name,
+		ProductType:     productType,
+		ProductVersion:  productVersion,
+		HostID:          hostID,
+		SystemBUID:      systemBUID,
+		FileName:        fileName,
+		PlistXML:        xmlBytes,
+		VerifiedTLS:     verified,
+		VerifyDetail:    verifyDetail,
+		WifiSyncEnabled: vo.wifiSyncEnabled,
+		WifiSyncDetail:  vo.wifiSyncDetail,
+		HasEscrowBag:    len(escrowBag) > 0,
+		Source:          "new_pair",
 	}, nil
 }
 
@@ -750,7 +897,11 @@ func ReadSystemPairRecord(udid string, deviceID int) (*ExportResult, error) {
 			res.ProductType = info.ProductType
 			res.ProductVersion = info.ProductVersion
 		}
-		res.VerifiedTLS, res.VerifyDetail = verifySessionTLS(deviceID, record)
+		vo := verifySessionTLSWithOptions(deviceID, record, false)
+		res.VerifiedTLS = vo.verified
+		res.VerifyDetail = vo.detail
+		res.WifiSyncEnabled = vo.wifiSyncEnabled
+		res.WifiSyncDetail = vo.wifiSyncDetail
 	} else {
 		res.VerifyDetail = "未提供活跃 USB deviceId，跳过在线 TLS 校验"
 	}
@@ -760,37 +911,89 @@ func ReadSystemPairRecord(udid string, deviceID int) (*ExportResult, error) {
 	return res, nil
 }
 
-func verifySessionTLS(deviceID int, record map[string]any) (bool, string) {
-	hostID := asString(record["HostID"])
-	hostCert, _ := record["HostCertificate"].([]byte)
-	hostKey, _ := record["HostPrivateKey"].([]byte)
-	rootCert, _ := record["RootCertificate"].([]byte)
-	if hostID == "" || len(hostCert) == 0 || len(hostKey) == 0 {
-		return false, "记录缺少 HostID / HostCertificate / HostPrivateKey"
+// EnableWifiSync enables wireless lockdown (EnableWifiConnections=true) on the
+// USB-connected device using the existing pairing record in usbmuxd.
+func EnableWifiSync(deviceID int, udid string) (bool, string, error) {
+	_, record, err := usbmux.ReadPairRecord(udid)
+	if err != nil {
+		return false, "", fmt.Errorf("读取本机配对记录失败：%w", err)
 	}
-	if len(rootCert) == 0 {
-		return false, "记录缺少 RootCertificate，无法校验设备证书"
+	if !hasLockdownKeys(record) {
+		return false, "", errors.New("本机配对记录缺少 HostCertificate / HostPrivateKey / HostID，请先完成配对")
 	}
 
 	c, err := DialUSB(deviceID)
 	if err != nil {
-		return false, fmt.Sprintf("连接 62078 校验失败：%v", err)
+		return false, "", fmt.Errorf("连接设备 62078 失败：%w", err)
 	}
 	defer c.Close()
 	c.deadline = time.Now().Add(verifyTimeout)
 
 	if _, err := c.QueryType(); err != nil {
-		return false, fmt.Sprintf("QueryType 校验失败：%v", err)
+		return false, "", fmt.Errorf("QueryType 失败：%w", err)
+	}
+	sessionID, _, err := c.startSessionWithRecord(record)
+	if err != nil {
+		return false, "", err
+	}
+	if sessionID != "" {
+		defer func() {
+			_, _ = c.Request(map[string]any{
+				"Request":   "StopSession",
+				"SessionID": sessionID,
+			}, 4*time.Second)
+		}()
+	}
+
+	enabledPtr, detail := checkOrEnableWifiSync(c, true)
+	enabled := enabledPtr != nil && *enabledPtr
+	if !enabled {
+		return false, detail, errors.New(detail)
+	}
+	return true, detail, nil
+}
+
+func verifySessionTLS(deviceID int, record map[string]any) (bool, string) {
+	vo := verifySessionTLSWithOptions(deviceID, record, false)
+	return vo.verified, vo.detail
+}
+
+func verifySessionTLSWithOptions(deviceID int, record map[string]any, autoEnableWifiSync bool) verifyOutcome {
+	hostID := asString(record["HostID"])
+	hostCert, _ := record["HostCertificate"].([]byte)
+	hostKey, _ := record["HostPrivateKey"].([]byte)
+	rootCert, _ := record["RootCertificate"].([]byte)
+	if hostID == "" || len(hostCert) == 0 || len(hostKey) == 0 {
+		return verifyOutcome{detail: "记录缺少 HostID / HostCertificate / HostPrivateKey"}
+	}
+	if len(rootCert) == 0 {
+		return verifyOutcome{detail: "记录缺少 RootCertificate，无法校验设备证书"}
+	}
+
+	c, err := DialUSB(deviceID)
+	if err != nil {
+		return verifyOutcome{detail: fmt.Sprintf("连接 62078 校验失败：%v", err)}
+	}
+	defer c.Close()
+	c.deadline = time.Now().Add(verifyTimeout)
+
+	if _, err := c.QueryType(); err != nil {
+		return verifyOutcome{detail: fmt.Sprintf("QueryType 校验失败：%v", err)}
 	}
 
 	sessionID, enableSSL, err := c.startSessionWithRecord(record)
 	if err != nil {
-		return false, err.Error()
+		return verifyOutcome{detail: err.Error()}
 	}
 	if !enableSSL {
-		return false, "设备未启用会话 SSL（EnableSessionSSL=false），未完成双向 TLS 校验"
+		return verifyOutcome{detail: "设备未启用会话 SSL（EnableSessionSSL=false），未完成双向 TLS 校验"}
 	}
 	devNameVal, err := c.GetValue("", "DeviceName")
+	var wifiEnabled *bool
+	var wifiDetail string
+	if err == nil {
+		wifiEnabled, wifiDetail = checkOrEnableWifiSync(c, autoEnableWifiSync)
+	}
 	if sessionID != "" {
 		_, _ = c.Request(map[string]any{
 			"Request":   "StopSession",
@@ -798,9 +1001,14 @@ func verifySessionTLS(deviceID int, record map[string]any) (bool, string) {
 		}, 4*time.Second)
 	}
 	if err != nil {
-		return false, fmt.Sprintf("TLS 内读取 DeviceName 失败：%v", err)
+		return verifyOutcome{detail: fmt.Sprintf("TLS 内读取 DeviceName 失败：%v", err)}
 	}
-	return true, fmt.Sprintf("StartSession + 双向 TLS 校验通过（设备：%s，设备证书已通过 RootCA 校验）", asString(devNameVal))
+	return verifyOutcome{
+		verified:        true,
+		detail:          fmt.Sprintf("StartSession + 双向 TLS 校验通过（设备：%s，设备证书已通过 RootCA 校验）", asString(devNameVal)),
+		wifiSyncEnabled: wifiEnabled,
+		wifiSyncDetail:  wifiDetail,
+	}
 }
 
 func hasLockdownKeys(record map[string]any) bool {

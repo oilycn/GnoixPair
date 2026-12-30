@@ -375,3 +375,49 @@ func TestUpgradeTLSVerifiesDeviceCertificateAgainstRoot(t *testing.T) {
 		t.Fatal("handshake without a root CA must fail")
 	}
 }
+
+func TestGetAndSetWifiSyncEnabled(t *testing.T) {
+	enabled := false
+	missing := true
+	c, cleanup := fakeLockdownd(t, func(req map[string]any) (map[string]any, bool) {
+		switch req["Request"] {
+		case "GetValue":
+			if req["Domain"] != wirelessLockdownDomain || req["Key"] != enableWifiSyncKey {
+				return map[string]any{"Error": "InvalidArg"}, true
+			}
+			if missing {
+				return map[string]any{"Error": "MissingValue"}, true
+			}
+			return map[string]any{"Value": enabled}, true
+		case "SetValue":
+			if req["Domain"] != wirelessLockdownDomain || req["Key"] != enableWifiSyncKey {
+				return map[string]any{"Error": "InvalidArg"}, true
+			}
+			val, _ := req["Value"].(bool)
+			enabled = val
+			missing = false
+			return map[string]any{}, true
+		}
+		return map[string]any{"Error": "UnknownRequest"}, true
+	})
+	defer cleanup()
+
+	got, err := c.GetWifiSyncEnabled()
+	if err != nil || got {
+		t.Fatalf("MissingValue should report (false, nil), got (%v, %v)", got, err)
+	}
+	if err := c.SetWifiSyncEnabled(true); err != nil {
+		t.Fatalf("SetWifiSyncEnabled(true): %v", err)
+	}
+	got, err = c.GetWifiSyncEnabled()
+	if err != nil || !got {
+		t.Fatalf("after enabling expected (true, nil), got (%v, %v)", got, err)
+	}
+	if err := c.SetWifiSyncEnabled(false); err != nil {
+		t.Fatalf("SetWifiSyncEnabled(false): %v", err)
+	}
+	got, err = c.GetWifiSyncEnabled()
+	if err != nil || got {
+		t.Fatalf("after disabling expected (false, nil), got (%v, %v)", got, err)
+	}
+}
